@@ -12,28 +12,8 @@ export async function disableAdapter(name) {
   return invoke('disable_adapter', { name });
 }
 
-export async function testConnectivity() {
-  return invoke('test_connectivity');
-}
-
-export async function testAdapterConnectivity(name) {
-  return invoke('test_adapter_connectivity', { name });
-}
-
-export async function setRoutingMetric(interfaceIndex, metric) {
-  return invoke('set_routing_metric', { interfaceIndex, metric });
-}
-
 export async function configureLoadBalancing(primaryIndex, secondaryIndex) {
   return invoke('configure_load_balancing', { primaryIndex, secondaryIndex });
-}
-
-export async function configureFailover(primaryIndex, secondaryIndex) {
-  return invoke('configure_failover', { primaryIndex, secondaryIndex });
-}
-
-export async function getMonitorState() {
-  return invoke('get_monitor_state');
 }
 
 export async function enableAutoFailover(primaryIndex, secondaryIndex, primaryName, secondaryName) {
@@ -42,10 +22,6 @@ export async function enableAutoFailover(primaryIndex, secondaryIndex, primaryNa
 
 export async function disableAutoFailover() {
   return invoke('disable_auto_failover');
-}
-
-export async function getFailoverState() {
-  return invoke('get_failover_state');
 }
 
 export async function getSettings() {
@@ -68,10 +44,6 @@ export async function adbStatus() {
   return invoke('adb_status');
 }
 
-export async function getLogs() {
-  return invoke('get_logs');
-}
-
 export async function getLogsIfChanged(knownLen) {
   return invoke('get_logs_if_changed', { knownLen });
 }
@@ -90,10 +62,6 @@ export async function getLogFiles() {
 
 export async function getLogByDate(date) {
   return invoke('get_log_by_date', { date });
-}
-
-export async function getAdapterDetails(name) {
-  return invoke('get_adapter_details', { name });
 }
 
 export async function getAllAdapterDetails() {
