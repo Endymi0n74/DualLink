@@ -364,21 +364,6 @@ pub fn test_connectivity_to(host: &str) -> Result<ConnectivityResult> {
     ping_host(host, PING_TIMEOUT_MS, None)
 }
 
-/// Test connectivity to the internet (default: 1.1.1.1)
-pub fn test_connectivity() -> Result<ConnectivityResult> {
-    test_connectivity_to(DEFAULT_PING_TARGET)
-}
-
-/// Test connectivity on a specific adapter
-///
-/// L'interface est réellement testée: la route vers la cible est épinglée sur
-/// cette interface avant le ping (cf. `ping_via_interface`), avec repli sur
-/// `ping -S` si l'épinglage est impossible.
-pub fn test_adapter_connectivity(adapter_name: &str) -> Result<ConnectivityResult> {
-    let route = RouteTarget::from_adapter_name(adapter_name)?;
-    Ok(ping_via_interface_lenient(DEFAULT_PING_TARGET, &route))
-}
-
 // ── Routage forcé (route hôte épinglée) ───────────────────────────
 
 //     Cible ──> table de routage Windows ──┬── route par défaut  (metrique 10/100)
@@ -397,18 +382,6 @@ pub struct RouteTarget {
     pub interface_index: u32,
     pub source_ip: Option<String>,
     pub gateway: Option<String>,
-}
-
-impl RouteTarget {
-    /// Résout une interface par son nom, en vue de ses identifiants de route.
-    pub fn from_adapter_name(name: &str) -> Result<RouteTarget> {
-        let details = get_adapter_details(name)?;
-        Ok(RouteTarget {
-            interface_index: details.interface_index,
-            source_ip: Some(details.ip_address),
-            gateway: Some(details.default_gateway),
-        })
-    }
 }
 
 /// Uniquement sur le code de sortie: la sortie de `route.exe` est localisée.
@@ -749,13 +722,6 @@ pub fn set_routing_metric(interface_index: u32, metric: u32) -> Result<()> {
 /// machine en routeur sur toutes ses interfaces, ce qui n'est pas l'effet
 /// recherché ici.
 pub fn configure_load_balancing(primary_index: u32, secondary_index: u32) -> Result<()> {
-    set_routing_metric(primary_index, METRIC_PRIMARY)?;
-    set_routing_metric(secondary_index, METRIC_SECONDARY)?;
-    Ok(())
-}
-
-/// Configure failover between two adapters
-pub fn configure_failover(primary_index: u32, secondary_index: u32) -> Result<()> {
     set_routing_metric(primary_index, METRIC_PRIMARY)?;
     set_routing_metric(secondary_index, METRIC_SECONDARY)?;
     Ok(())

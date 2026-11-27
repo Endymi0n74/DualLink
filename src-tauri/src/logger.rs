@@ -108,11 +108,6 @@ pub fn log_file(msg: &str) {
     append_line(&line);
 }
 
-/// Read today's log file content
-pub fn read_today_log() -> String {
-    fs::read_to_string(log_file_path()).unwrap_or_default()
-}
-
 /// Contenu du log du jour, seulement si sa taille a changé.
 ///
 /// Le fichier est ouvert en append seul: sa taille ne peut qu'augmenter (ou

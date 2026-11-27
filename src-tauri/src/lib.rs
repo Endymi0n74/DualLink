@@ -13,7 +13,7 @@ use tauri::{
 use tokio::sync::RwLock;
 
 use monitor::{FailoverConfig, FailoverState, MonitorState, Settings};
-use network::{AdapterDetails, ConnectivityResult, NetworkAdapter};
+use network::{AdapterDetails, NetworkAdapter};
 
 struct AppState {
     monitor_state: Arc<RwLock<MonitorState>>,
@@ -86,53 +86,6 @@ async fn disable_adapter(name: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn test_connectivity() -> Result<ConnectivityResult, String> {
-    logger::log_file("CMD test_connectivity");
-
-    let result = blocking(|| network::test_connectivity().map_err(|e| format!("{e:#}"))).await;
-
-    if let Err(e) = &result {
-        logger::log_file(&format!("CMD test_connectivity ERROR: {e}"));
-    }
-
-    result
-}
-
-#[tauri::command]
-async fn test_adapter_connectivity(name: String) -> Result<ConnectivityResult, String> {
-    logger::log_file(&format!("CMD test_adapter_connectivity: {name}"));
-    let label = format!("test_adapter_connectivity '{name}'");
-
-    let result =
-        blocking(move || network::test_adapter_connectivity(&name).map_err(|e| format!("{e:#}")))
-            .await;
-
-    if let Err(e) = &result {
-        logger::log_file(&format!("CMD {label} ERROR: {e}"));
-    }
-
-    result
-}
-
-#[tauri::command]
-async fn set_routing_metric(interface_index: u32, metric: u32) -> Result<(), String> {
-    logger::log_file(&format!(
-        "CMD set_routing_metric: {interface_index} -> {metric}"
-    ));
-
-    let result = blocking(move || {
-        network::set_routing_metric(interface_index, metric).map_err(|e| format!("{e:#}"))
-    })
-    .await;
-
-    log_unit_result(
-        &format!("set_routing_metric({interface_index}, {metric})"),
-        &result,
-    );
-    result
-}
-
-#[tauri::command]
 async fn configure_load_balancing(primary_index: u32, secondary_index: u32) -> Result<(), String> {
     logger::log_file(&format!(
         "CMD configure_load_balancing: {primary_index} / {secondary_index}"
@@ -151,30 +104,6 @@ async fn configure_load_balancing(primary_index: u32, secondary_index: u32) -> R
         &result,
     );
     result
-}
-
-#[tauri::command]
-async fn configure_failover(primary_index: u32, secondary_index: u32) -> Result<(), String> {
-    logger::log_file(&format!(
-        "CMD configure_failover: {primary_index} / {secondary_index}"
-    ));
-
-    let result = blocking(move || {
-        network::configure_failover(primary_index, secondary_index).map_err(|e| format!("{e:#}"))
-    })
-    .await;
-
-    log_unit_result(
-        &format!("configure_failover({primary_index}, {secondary_index})"),
-        &result,
-    );
-    result
-}
-
-#[tauri::command]
-async fn get_monitor_state(state: tauri::State<'_, AppState>) -> Result<MonitorState, String> {
-    let monitor = state.monitor_state.read().await;
-    Ok(monitor.clone())
 }
 
 #[tauri::command]
@@ -338,20 +267,9 @@ async fn disable_auto_failover(state: tauri::State<'_, AppState>) -> Result<Fail
 }
 
 #[tauri::command]
-async fn get_failover_state(state: tauri::State<'_, AppState>) -> Result<FailoverState, String> {
-    let monitor = state.monitor_state.read().await;
-    Ok(monitor.failover.clone())
-}
-
-#[tauri::command]
 async fn get_settings(state: tauri::State<'_, AppState>) -> Result<Settings, String> {
     let s = state.settings.read().await;
     Ok(s.clone())
-}
-
-#[tauri::command]
-fn get_logs() -> Result<String, String> {
-    Ok(logger::read_today_log())
 }
 
 #[derive(serde::Serialize)]
@@ -400,21 +318,6 @@ fn get_log_files() -> Result<Vec<String>, String> {
 #[tauri::command]
 fn get_log_by_date(date: String) -> Result<String, String> {
     Ok(logger::read_log_file(&date))
-}
-
-#[tauri::command]
-async fn get_adapter_details(name: String) -> Result<AdapterDetails, String> {
-    logger::log_file(&format!("CMD get_adapter_details: {name}"));
-    let label = format!("get_adapter_details '{name}'");
-
-    let result =
-        blocking(move || network::get_adapter_details(&name).map_err(|e| format!("{e:#}"))).await;
-
-    if let Err(e) = &result {
-        logger::log_file(&format!("CMD {label} ERROR: {e}"));
-    }
-
-    result
 }
 
 #[tauri::command]
@@ -645,27 +548,19 @@ pub fn run() {
             list_adapters,
             enable_adapter,
             disable_adapter,
-            test_connectivity,
-            test_adapter_connectivity,
-            set_routing_metric,
             configure_load_balancing,
-            configure_failover,
-            get_monitor_state,
             enable_auto_failover,
             disable_auto_failover,
-            get_failover_state,
             get_settings,
             save_settings,
             arm_usb_tethering,
             open_tethering_screen,
             adb_status,
-            get_logs,
             get_logs_if_changed,
             get_app_version,
             get_elevation_status,
             get_log_files,
             get_log_by_date,
-            get_adapter_details,
             get_all_adapter_details,
         ])
         .setup(move |app| {
