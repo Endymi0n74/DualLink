@@ -33,6 +33,8 @@ Windows.
 
 - Run CI `47784968578` (tag `v1.3.6`) : build Windows réussi en 7 min 09, release en 15 s, trois
   artefacts publiés (NSIS 2,25 Mio, MSI 3,35 Mio, ZIP portable 2,95 Mio), release marquée *Latest*.
+- 66 tests à la release, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, build
+  Vite 26,62 kB à la release.
 
 ## [1.3.5] — 2026-10-29
 
@@ -55,6 +57,7 @@ v1.3.4.
 - Run CI `40902420943` (tag `v1.3.5`) : les deux jobs passent, y compris `download-artifact@v8` et
   `action-gh-release@v3`, jamais exercés avant. `Node.js 20` compte 2 occurrences dans les logs de la
   v1.3.4 contre 0 dans ceux de la v1.3.5.
+- 44 tests, build Vite 27,60 kB ; artefacts NSIS 2,36 Mio, MSI 3,52 Mio, ZIP portable 3,10 Mio.
 
 ## [1.3.4] — 2026-10-29
 
@@ -72,6 +75,13 @@ la v1.3.3.
 
 - Releases et tags v1.3.2 et v1.3.3, remplacés par celles de la v1.3.4.
 
+### Vérifié
+
+- 44 tests, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, build Vite 27,60 kB.
+- Run CI `40872170968` ; NSIS 2,36 Mio, MSI 3,52 Mio, ZIP portable 3,10 Mio.
+- Corps de release : un lien relatif (`../blob/master/CHANGELOG.md`) ne résout pas sur GitHub ;
+  utiliser l'URL absolue.
+
 ## [1.3.3] — 2026-10-26
 
 ### Corrigé
@@ -88,6 +98,11 @@ la v1.3.3.
 - `settings.json` écrit dans un fichier temporaire puis renommé : un arrêt pendant l'écriture ne
   laisse plus un JSON tronqué remplacé silencieusement par les défauts.
 
+### Vérifié
+
+- 44 tests, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, build release Windows.
+- Run CI `40287261678` ; NSIS 2,25 Mio, MSI 3,36 Mio, ZIP portable 2,96 Mio.
+
 ## [1.3.2] — 2026-10-20
 
 ### Ajouté
@@ -100,6 +115,17 @@ la v1.3.3.
 
 - Processus sans délai maximal : un `Get-NetAdapter` bloqué pendant une ré-énumération USB gelait le
   monitor. Délais appliqués (PowerShell 20 s, ping/route 10 s, adb 15 s).
+
+### Modifié
+
+- README FR/EN : prérequis et limites du partage ADB, section Monitoring, onglets Interface et Logs
+  à jour.
+
+### Vérifié
+
+- 41 tests, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, build release Windows.
+- Cycle ADB testé sur POCO X7 : partage activé, ping à 0 % de perte.
+- Run CI `39487390914` ; NSIS 2,35 Mio, MSI 3,51 Mio, ZIP portable 3,10 Mio.
 
 ## [1.3.1] — 2026-10-20
 
@@ -118,11 +144,25 @@ la v1.3.3.
 - Liste des cartes rafraîchie à chaud quand le matériel change.
 - Journal : rendu uniquement si le fichier a grossi.
 
+### Vérifié
+
+- 36 tests, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, build release Windows.
+- Run CI `39478984625` ; NSIS 2,32 Mio, MSI 3,46 Mio, ZIP portable 3,05 Mio.
+
 ## [1.3.0] — 2026-10-16
 
 ### Ajouté
 
 - Montage automatique du partage USB du téléphone au branchement (retiré en v1.3.1).
+
+### Modifié
+
+- README FR/EN : ligne « Montage USB auto » ajoutée ; badges de version alignés.
+
+### Vérifié
+
+- Build release Windows ; artefacts NSIS 2,21 Mio et MSI 3,29 Mio.
+- CI réussie, trois artefacts publiés (NSIS, MSI, ZIP portable).
 
 ## [1.2.3] — 2026-10-14
 
@@ -130,6 +170,16 @@ la v1.3.3.
 
 - Métriques nominales rétablies lors d'une désactivation pendant une bascule, et à la sortie par le
   menu Quitter.
+
+### Modifié
+
+- README FR/EN et badges de version mis à jour.
+
+### Vérifié
+
+- 27/27 tests, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, build release.
+- NSIS 2,21 Mio, MSI 3,29 Mio ; ZIP portable généré par la CI.
+- Workflow CI réussi, trois artefacts téléchargeables.
 
 ## [1.2.2] — 2026-10-11
 
