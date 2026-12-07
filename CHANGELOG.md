@@ -3,6 +3,31 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions selon
 [SemVer](https://semver.org/lang/fr/). Fenêtre Windows uniquement.
 
+## [Non publié]
+
+Sur `master`, depuis la v1.3.5.
+
+### Ajouté
+
+- **Persistance du failover** : la configuration est écrite dans `settings.json` et l'état est
+  réaligné au démarrage sur les métriques réellement en place. Un arrêt en pleine bascule ne
+  repart plus en affichant « aucun failover » alors que le secondaire reste prioritaire.
+- **Sondes multi-cibles** : chaque carte est testée sur 2 à 3 adresses (cible configurée
+  complétée par des résolveurs publics), en ICMP puis en TCP 443 quand l'ICMP se tait. Une seule
+  cible joignable suffit ; la bascule n'a lieu que si toutes échouent. Le bandeau affiche les
+  cibles et le journal garde une ligne par transition.
+- `Agents.md` : règle d'installation immuable (tout va sous `D:\codex`, rien sous `C:\` sans
+  accord explicite).
+
+### Modifié
+
+- Les cartes virtuelles sont reconnues côté Rust par les champs `Virtual` et `HardwareInterface`
+  de `Get-NetAdapter`, et non plus par les mots-clés du nom dans `ui.js` : un VPN nommé
+  « Ethernet 2 » n'est plus proposé pour le mode appliqué, une carte physique nommée « Virtual
+  Ethernet » le redevient.
+- README FR/EN : « Load Balancing » décrit comme une répartition de priorité (une destination
+  suit une seule interface), note sur l'élévation UAC, icônes de l'en-tête.
+
 ## [1.3.5] — 2026-10-29
 
 Outillage de publication. **Aucun changement de code** : binaire fonctionnellement identique à la
@@ -21,6 +46,9 @@ v1.3.4.
 
 - Run CI `40898795301` (`workflow_dispatch` sur `master`) : build Windows réussi, `node v24.22.1`
   installé, plus aucune annotation `Node.js 20 is deprecated`.
+- Run CI `40902420943` (tag `v1.3.5`) : les deux jobs passent, y compris `download-artifact@v8` et
+  `action-gh-release@v3`, jamais exercés avant. `Node.js 20` compte 2 occurrences dans les logs de la
+  v1.3.4 contre 0 dans ceux de la v1.3.5.
 
 ## [1.3.4] — 2026-10-29
 
@@ -32,7 +60,7 @@ la v1.3.3.
 - `CHANGELOG.md` créé, historique consolidé depuis la v1.2.0.
 - README FR et EN : badge de version, lien vers le journal des versions, section Téléchargement
   alignée sur les trois artefacts réellement publiés.
-- `Agents.md` (ex `kumo agent.md`) : renommage et règle d'installation (tout sous `D:\codex`).
+- `Agents.md` : renommage de `kumo agent.md`.
 
 ### Retiré
 

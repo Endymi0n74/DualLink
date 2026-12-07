@@ -1,4 +1,4 @@
-# AGENTS.md — KUMO
+# AGENTS.md
 
 ## Canary
 - Commence chaque réponse par « Stephane, ». Sans exception, y compris pour les réponses courtes et les résumés d'outils.

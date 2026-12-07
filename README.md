@@ -26,11 +26,11 @@ Vous avez une **Box ADSL** qui rame et un **partage de connexion téléphone** ?
 |---------|-------------|
 | 🔌 **Toggle adapters** | Activez/désactivez vos cartes réseau en un clic |
 | 📱 **Partage USB (ADB)** | Branchez le téléphone : DualLink passe sa fonction USB en `rndis` (ADB), la carte apparaît seule |
-| ⚖️ **Load Balancing** | Métriques dynamiques pour répartir le trafic |
+| ⚖️ **Load Balancing** | Métriques posées sur les deux cartes : le trafic suit la plus basse, une destination n'utilise donc qu'une interface |
 | 🛡️ **Failover auto** | Détection de perte (2 échecs) → bascule. Restauration (3 succès) → retour |
 | 📊 **Dashboard temps réel** | Graphique canvas de latence, stats min/max/moyenne, historique 10 mesures |
 | 🔬 **Mode Expert** | IP, masque, passerelle, DNS, DHCP, métrique routing par adapter |
-| ⚙️ **Settings configurables** | Intervalle ping, cible IP, refresh adapters — persistés en JSON |
+| ⚙️ **Settings configurables** | Intervalle ping, cible IP, refresh adapters, partage USB (ADB) — persistés en JSON |
 | 📋 **Log viewer** | Onglet logs interrogé toutes les 10 s, rendu uniquement si le fichier a grossi, coloration par type, sélecteur date |
 | 🔲 **System tray** | Minimise dans la barre des tâches au lieu de fermer |
 | 🔒 **Admin auto** | Demande les droits admin au lancement (UAC) |
@@ -84,7 +84,7 @@ Téléchargez depuis les [Releases GitHub](https://github.com/Endymi0n74/DualLin
 > ⚠️ L'application demande les **droits admin** au lancement (UAC) pour gérer les cartes réseau.
 >
 > Si votre session Windows est en UAC « refus uniquement » pour votre compte,
-l'élévation peut échouer silencieusement. Lancez alors :
+> l'élévation peut échouer silencieusement. Lancez alors :
 > `Start-Process ".\duallink.exe" -Verb RunAs`
 
 ---

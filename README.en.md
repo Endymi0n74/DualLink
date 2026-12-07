@@ -13,7 +13,8 @@
 Do you have a sluggish **ADSL Box** and a **shared phone connection**? DualLink lets you:
 
 - **Enable/disable** each network adapter individually
-- **Load Balancing** — spread traffic across your connections
+- **Load Balancing** — priority split through route metrics: one destination follows a single
+  interface, the lowest metric one
 - **Automatic Failover** — if a connection drops, switch to the other one with no manual intervention
 - **Monitor** latency in real time with a canvas chart
 - **Expert Mode** — view IP, gateway, DNS, DHCP, metric per adapter
@@ -26,7 +27,7 @@ Do you have a sluggish **ADSL Box** and a **shared phone connection**? DualLink 
 |---------|-------------|
 | 🔌 **Toggle adapters** | Enable/disable your network adapters in one click |
 | 📱 **USB sharing (ADB)** | Plug the phone in: DualLink switches its USB function to `rndis` over ADB, the adapter shows up on its own |
-| ⚖️ **Load Balancing** | Dynamic metrics to spread traffic |
+| ⚖️ **Load Balancing** | Metrics set on both adapters: traffic follows the lowest one, so a destination uses a single interface |
 | 🛡️ **Failover auto** | Loss detection (2 failures) → switch. Recovery (3 successes) → switch back |
 | 📊 **Real-time dashboard** | Canvas latency chart, min/max/average stats, history of 10 measurements |
 | 🔬 **Expert Mode** | IP, subnet mask, gateway, DNS, DHCP, routing metric per adapter |
@@ -36,6 +37,7 @@ Do you have a sluggish **ADSL Box** and a **shared phone connection**? DualLink 
 | 🔒 **Admin auto** | Requests admin rights at launch (UAC) |
 | 🚫 **Zero windows** | No visible PowerShell window — everything runs in the background |
 | 🔒 **Single instance** | Only one instance allowed — no duplicate tray icons |
+| 🔗 **Custom icons** | Two interlocked rings (DualLink's "links"), version shown in the header |
 
 ---
 
@@ -80,6 +82,10 @@ Download from the [GitHub Releases](https://github.com/Endymi0n74/DualLink/relea
 ```
 
 > ⚠️ The application requests **admin rights** at launch (UAC) to manage network adapters.
+>
+> If your Windows session runs UAC as "prompt only when denied" for your account,
+> the elevation may fail silently. Run it as:
+> `Start-Process ".\duallink.exe" -Verb RunAs`
 
 ---
 

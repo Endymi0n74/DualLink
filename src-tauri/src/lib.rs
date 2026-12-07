@@ -192,28 +192,38 @@ async fn enable_auto_failover(
     let gateway = primary_details.default_gateway.clone();
     let primary_ip = primary_details.ip_address.clone();
 
+    // Deux à trois cibles: une cible unique qui filtre l'ICMP faisait basculer
+    // un primaire pourtant sain. Les secours complètent la cible de
+    // l'utilisateur, sans doublon.
+    let probe_targets = monitor::probe_list(std::slice::from_ref(&probe_target), "");
+
     // Métriques initiales: primaire=10, secondaire=100. Un échec ici est
     // remonté au frontend plutôt que d'ignoré: le failover resterait inactif
     // côté table de routage alors que l'UI afficherait « standby ».
     set_nominal_metrics(primary_index, secondary_index).await?;
 
-    let mut monitor = state.monitor_state.write().await;
-    monitor.failover = FailoverState {
-        config: FailoverConfig {
-            enabled: true,
-            primary_index,
-            secondary_index,
-            primary_name,
-            secondary_name,
-            primary_gateway: Some(gateway),
-            primary_ip: Some(primary_ip),
-            probe_target,
-        },
-        is_failed_over: false,
-        failover_count: 0,
-        last_switch: "Never".to_string(),
+    let failover = {
+        let mut monitor = state.monitor_state.write().await;
+        monitor.failover = FailoverState {
+            config: FailoverConfig {
+                enabled: true,
+                primary_index,
+                secondary_index,
+                primary_name,
+                secondary_name,
+                primary_gateway: Some(gateway),
+                primary_ip: Some(primary_ip),
+                probe_targets,
+            },
+            is_failed_over: false,
+            failover_count: 0,
+            last_switch: "Never".to_string(),
+        };
+        monitor.failover.clone()
     };
-    Ok(monitor.failover.clone())
+
+    persist_failover(&state, &failover.config).await;
+    Ok(failover)
 }
 
 #[tauri::command]
@@ -259,14 +269,19 @@ async fn disable_auto_failover(state: tauri::State<'_, AppState>) -> Result<Fail
         }
     }
 
-    let mut monitor = state.monitor_state.write().await;
-    if let Some(e) = restore_error {
-        monitor.failover.last_switch = format!(
-            "{} | WARN failover desactive mais metriques non restaurees: {e}",
-            monitor.failover.last_switch
-        );
-    }
-    Ok(monitor.failover.clone())
+    let failover = {
+        let mut monitor = state.monitor_state.write().await;
+        if let Some(e) = restore_error {
+            monitor.failover.last_switch = format!(
+                "{} | WARN failover desactive mais metriques non restaurees: {e}",
+                monitor.failover.last_switch
+            );
+        }
+        monitor.failover.clone()
+    };
+
+    persist_failover(&state, &failover.config).await;
+    Ok(failover)
 }
 
 #[tauri::command]
@@ -353,12 +368,16 @@ async fn save_settings(
     // La validation est appliquée ici comme au chargement: `Settings::load`
     // relit ce fichier au prochain démarrage, un fichier non borné aurait donc
     // un effet différent selon le moment où il est relu.
+    // Le failover n'est pas piloté par cet écran: sa configuration est
+    // conservée telle quelle, sinon enregistrer un réglage l'effacerait.
+    let failover = state.settings.read().await.failover.clone();
     let requested = Settings {
         interval_secs,
         ping_target: ping_target.clone(),
         adapter_refresh_secs,
         usb_tether_auto,
         adb_path,
+        failover,
     };
     let new_settings = requested.clone().validated();
 
@@ -463,6 +482,74 @@ async fn adb_status(state: tauri::State<'_, AppState>) -> Result<AdbStatus, Stri
     .await
 }
 
+/// Enregistre la configuration failover dans `settings.json`.
+///
+/// Un échec d'écriture est journalisé, pas remonté: la table de routage est
+/// déjà modifiée à ce stade, refuser la commande laisserait l'UI en arrière
+/// d'un failover pourtant actif.
+async fn persist_failover(state: &tauri::State<'_, AppState>, config: &FailoverConfig) {
+    let mut settings = state.settings.write().await;
+    settings.failover = config.clone();
+
+    match settings.save() {
+        Ok(()) => logger::log_file("Failover enregistre dans settings.json"),
+        Err(e) => logger::log_file(&format!("ERROR sauvegarde failover: {e}")),
+    }
+}
+
+/// Métrique IPv4 lue pour une interface, si la carte existe.
+fn metric_of(details: &[AdapterDetails], interface_index: u32) -> Option<u32> {
+    details
+        .iter()
+        .find(|d| d.interface_index == interface_index)
+        .and_then(|d| d.routing_metric)
+}
+
+/// État failover restauré depuis `settings.json`, réaligné sur la table de
+/// routage réelle.
+///
+/// La lecture des métriques demande une élévation: sans elle, l'état est
+/// repris tel quel plutôt que d'être deviné.
+fn restore_failover(config: &FailoverConfig) -> FailoverState {
+    let state = FailoverState {
+        config: config.clone(),
+        ..FailoverState::default()
+    };
+
+    if !config.enabled {
+        return state;
+    }
+
+    logger::log_file(&format!(
+        "Reprise failover: {}({}) -> {}({})",
+        config.primary_name, config.primary_index, config.secondary_name, config.secondary_index
+    ));
+
+    if !network::is_elevated() {
+        logger::log_file("WARN reprise failover: sans elevation, metriques non relues");
+        return state;
+    }
+
+    let metrics = match network::get_all_adapter_details() {
+        Ok(details) => (
+            metric_of(&details, config.primary_index),
+            metric_of(&details, config.secondary_index),
+        ),
+        Err(e) => {
+            logger::log_file(&format!(
+                "ERROR reprise failover: lecture des metriques: {e:#}"
+            ));
+            (None, None)
+        }
+    };
+
+    let (restored, message) = monitor::reconcile_failover(state, metrics.0, metrics.1);
+    if let Some(line) = message {
+        logger::log_file(&line);
+    }
+    restored
+}
+
 /// Rétablit les métriques nominales (primaire=10, secondaire=100) si un
 /// failover est actif. Appelé à la sortie de l'app.
 async fn restore_nominal_metrics_if_failed_over(app: &tauri::AppHandle) {
@@ -499,8 +586,17 @@ pub fn run() {
     // trace l'état dès le démarrage pour diagnostiquer en un coup d'œil.
     logger::log_file(&format!("Elevated: {}", network::is_elevated()));
 
-    let monitor_state = Arc::new(RwLock::new(MonitorState::default()));
     let loaded_settings = Settings::load();
+
+    // ── Reprise du failover après un arrêt de l'app ──
+    // L'état publié repartait de zéro: un redémarrage en pleine bascule
+    // affichait « aucun failover » alors que le secondaire restait
+    // prioritaire. Config relue dans settings.json et réalignée sur les
+    // métriques réellement en place.
+    let monitor_state = Arc::new(RwLock::new(MonitorState {
+        failover: restore_failover(&loaded_settings.failover),
+        ..MonitorState::default()
+    }));
 
     // ── Nettoyage des routes de test orphelines ──
     // Si l'app meurt entre la pose et le retrait d'une route hôte /32 sur la

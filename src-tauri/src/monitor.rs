@@ -2,7 +2,7 @@ use crate::adb;
 use crate::logger;
 use crate::network;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use tauri::Emitter;
 use tokio::sync::RwLock;
@@ -31,6 +31,14 @@ const MAX_ADB_PATH_LEN: usize = 260;
 /// Délai minimal entre deux tentatives de partage USB via ADB.
 const USB_TETHER_CHECK_SECS: u64 = 10;
 
+/// Nombre maximal de cibles de sonde: au-delà, la majorité ne gagne rien et
+/// chaque cible coûte une route épinglée et deux mesures.
+const MAX_PROBE_TARGETS: usize = 3;
+
+/// Adresses de secours, ajoutées à la cible de l'utilisateur: deux résolveurs
+/// publics qui répondent en ICMP et acceptent un handshake TCP 443.
+const PROBE_FALLBACK_TARGETS: [&str; 2] = ["1.1.1.1", "8.8.8.8"];
+
 // ─── Settings ────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,6 +55,13 @@ pub struct Settings {
     /// Chemin de `adb.exe`. Vide: détection automatique (PATH, winget, SDK).
     #[serde(default)]
     pub adb_path: String,
+    /// Configuration du failover automatique, conservée entre deux lancements.
+    ///
+    /// Sans elle, `run()` repartait d'un état vide: l'UI annonçait « aucun
+    /// failover » après un redémarrage pendant une bascule, alors que le
+    /// secondaire restait prioritaire dans la table de routage.
+    #[serde(default)]
+    pub failover: FailoverConfig,
 }
 
 /// Valeur par défaut d'un booléen activé (les anciens fichiers n'ont pas le champ).
@@ -62,6 +77,7 @@ impl Default for Settings {
             adapter_refresh_secs: 30,
             usb_tether_auto: true,
             adb_path: String::new(),
+            failover: FailoverConfig::default(),
         }
     }
 }
@@ -123,6 +139,7 @@ impl Settings {
                 .chars()
                 .take(MAX_ADB_PATH_LEN)
                 .collect(),
+            failover: self.failover,
         }
     }
 
@@ -186,13 +203,20 @@ pub struct FailoverConfig {
     /// Adresse IPv4 du primaire, utilisée comme source des sondes.
     #[serde(default)]
     pub primary_ip: Option<String>,
-    /// Cible de sonde résolue en IPv4 à l'activation.
+    /// Cibles de sonde résolues en IPv4 à l'activation, 2 à 3.
     ///
-    /// La route hôte de test exige une adresse numérique: un nom d'hôte
+    /// La route hôte de test exige des adresses numériques: un nom d'hôte
     /// échouerait à chaque tick. Vide dans une configuration héritée, auquel
-    /// cas la cible du tick est utilisée.
+    /// cas la cible du tick sert de point de départ.
     #[serde(default)]
-    pub probe_target: String,
+    pub probe_targets: Vec<String>,
+}
+
+impl FailoverConfig {
+    /// Cibles de sonde effectives, complétées par les adresses de secours.
+    fn targets_for(&self, fallback: &str) -> Vec<String> {
+        probe_list(&self.probe_targets, fallback)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -210,6 +234,80 @@ impl Default for FailoverState {
             is_failed_over: false,
             failover_count: 0,
             last_switch: "Never".to_string(),
+        }
+    }
+}
+
+// ─── Reprise après redémarrage ───────────────────────────────────
+
+/// Ce que la table de routage montre pour la paire configurée.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutingDrift {
+    /// Primaire 10, secondaire 100: aucun failover en cours.
+    Nominal,
+    /// Primaire 100, secondaire 10: la bascule a survécu à l'arrêt de l'app.
+    Switched,
+    /// Autre chose: métrique modifiée à la main, carte absente, lecture KO.
+    Unknown,
+}
+
+/// Compare les métriques lues dans Windows aux deux états connus.
+///
+/// Fonction pure: le démarrage ne doit rien décider d'autre que ce constat.
+pub fn routing_drift(primary_metric: Option<u32>, secondary_metric: Option<u32>) -> RoutingDrift {
+    match (primary_metric, secondary_metric) {
+        (Some(p), Some(s)) if p == network::METRIC_PRIMARY && s == network::METRIC_SECONDARY => {
+            RoutingDrift::Nominal
+        }
+        (Some(p), Some(s)) if p == network::METRIC_SECONDARY && s == network::METRIC_PRIMARY => {
+            RoutingDrift::Switched
+        }
+        _ => RoutingDrift::Unknown,
+    }
+}
+
+/// Aligne l'état failover restauré sur les métriques réellement en place.
+///
+/// Un arrêt brutal pendant une bascule laissait le secondaire à la métrique
+/// 10; le monitor repartait pourtant de `is_failed_over = false` et croyait
+/// n'avoir jamais quitté l'état nominal, donc ne restaurait jamais le
+/// primaire. L'état est repris pour que la récupération soit réévaluée.
+///
+/// Retourne l'état corrigé et la ligne de journal: `None` quand la table de
+/// routage confirme l'état restauré.
+pub fn reconcile_failover(
+    mut state: FailoverState,
+    primary_metric: Option<u32>,
+    secondary_metric: Option<u32>,
+) -> (FailoverState, Option<String>) {
+    if !state.config.enabled {
+        return (state, None);
+    }
+
+    match routing_drift(primary_metric, secondary_metric) {
+        RoutingDrift::Nominal => (state, None),
+        RoutingDrift::Switched => {
+            state.is_failed_over = true;
+            state.last_switch = "Reprise après redémarrage".to_string();
+
+            let message = format!(
+                "STARTUP failover: bascule encore active dans la table de routage \
+                 (if {} = {}, if {} = {}) -> failover repris",
+                state.config.primary_index,
+                primary_metric.unwrap_or(network::METRIC_SECONDARY),
+                state.config.secondary_index,
+                secondary_metric.unwrap_or(network::METRIC_PRIMARY),
+            );
+            (state, Some(message))
+        }
+        RoutingDrift::Unknown => {
+            state.is_failed_over = false;
+            let message = format!(
+                "WARN STARTUP failover: metriques inattendues (primaire {:?}, \
+                 secondaire {:?}), etat suppose nominal",
+                primary_metric, secondary_metric
+            );
+            (state, Some(message))
         }
     }
 }
@@ -391,31 +489,124 @@ impl Default for MonitorState {
 static WARN_GATEWAY_MISSING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// Cible réellement épinglée: l'IPv4 résolue à l'activation, sinon la cible
-/// du tick (configuration héritée, antérieure à ce champ).
-fn probe_host<'a>(config: &'a FailoverConfig, fallback: &'a str) -> &'a str {
-    if config.probe_target.trim().is_empty() {
-        fallback
-    } else {
-        &config.probe_target
+/// Dernier verdict de la sonde primaire (0 inconnu, 1 joignable, 2 injoignable).
+///
+/// Sert à ne journaliser que les transitions: une panne longue écrivait une
+/// ligne par tick, et le retour du primaire n'était signalé nulle part.
+static LAST_PROBE_VERDICT: AtomicU8 = AtomicU8::new(0);
+
+// ─── Verdicts de sonde (fonctions pures) ─────────────────────────
+
+/// Le primaire laisse-t-il passer du trafic ?
+///
+/// Une seule cible joignable suffit: elle prouve que le primaire achemine,
+/// donc il faut que TOUTES les cibles mesurées échouent pour conclure à la
+/// panne. Un vote strictement majoritaire serait dangereux ici: avec une cible
+/// interne à l'utilisateur qui répond et deux résolveurs publics bloqués par
+/// un filtrage d'entreprise, la majorité condamnerait un primaire sain — la
+/// fausse bascule que cette sonde doit précisément éviter.
+///
+/// Les cibles sans aucune mesure (route impossible, adresse non numérique)
+/// sont ignorées. `None` quand aucune cible n'a pu être mesurée: la décision
+/// reste suspendue plutôt que prise sur une absence de mesure.
+fn link_reachable(probes: &[network::TargetProbe]) -> Option<bool> {
+    let mut measured = false;
+
+    for probe in probes {
+        if probe.icmp == Some(true) || probe.tcp == Some(true) {
+            return Some(true);
+        }
+
+        if probe.icmp.is_some() || probe.tcp.is_some() {
+            measured = true;
+        }
+    }
+
+    measured.then_some(false)
+}
+
+/// Message à journaliser pour un changement de verdict de sonde.
+///
+/// `None` quand le verdict est stable. Le retour à la normale a son propre
+/// message: il était silencieux, alors qu'il compte autant que la panne.
+fn verdict_transition(previous: Option<bool>, current: bool) -> Option<&'static str> {
+    match (previous, current) {
+        (Some(false), true) => Some("Sonde primaire: de nouveau joignable"),
+        (Some(true) | None, false) => Some("Sonde primaire: aucune cible joignable"),
+        _ => None,
     }
 }
 
+/// Résumé des mesures, cible par cible, pour le journal.
+///
+/// Une bascule doit pouvoir s'expliquer après coup: sans ce détail, on ne sait
+/// pas quel protocole a échoué sur quelle cible.
+fn probe_summary(probes: &[network::TargetProbe]) -> String {
+    fn mark(value: Option<bool>) -> &'static str {
+        match value {
+            Some(true) => "ok",
+            Some(false) => "ko",
+            None => "-",
+        }
+    }
+
+    probes
+        .iter()
+        .map(|p| format!("{}(icmp {}, tcp {})", p.target, mark(p.icmp), mark(p.tcp)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Cibles à sonder: celles fournies, complétées par les adresses de secours,
+/// sans doublon, au plus `MAX_PROBE_TARGETS`.
+///
+/// Une cible unique qui filtrait l'ICMP faisait basculer un primaire pourtant
+/// sain: la deuxième et la troisième cible servent de recours quand l'une
+/// n'accepte qu'un des deux protocoles. Fonction pure, testée sans réseau.
+pub fn probe_list(configured: &[String], fallback: &str) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::with_capacity(MAX_PROBE_TARGETS);
+
+    for candidate in configured
+        .iter()
+        .map(String::as_str)
+        .chain(std::iter::once(fallback))
+        .chain(PROBE_FALLBACK_TARGETS)
+    {
+        let candidate = candidate.trim();
+        if candidate.is_empty() || targets.iter().any(|t| t == candidate) {
+            continue;
+        }
+
+        targets.push(candidate.to_string());
+        if targets.len() == MAX_PROBE_TARGETS {
+            break;
+        }
+    }
+
+    targets
+}
+
 /// Teste la joignabilité du PRIMAIRE via une route hôte épinglée.
+///
+/// Chaque cible (2 à 3) est mesurée en ICMP et, si l'ICMP se tait, par un
+/// handshake TCP 443. Une seule cible joignable suffit à conclure que le
+/// primaire fonctionne: une cible isolée qui filtre l'ICMP ne fait donc plus
+/// basculer un primaire sain.
+///
+/// Coût borné: 2 s d'ICMP puis 0,8 s de TCP par cible muette, soit 8,4 s au
+/// pire pour trois cibles. Une cible qui répond revient en quelques dizaines
+/// de millisecondes, sans handshake TCP. Trois cibles coûtent aussi trois
+/// routes épinglées, soit neuf processus par tick en régime sain (~100 ms).
 ///
 /// Retourne `None` quand la sonde n'a pas lieu d'être: failover désactivé, ou
 /// primaire sans passerelle connue (impossible d'épingler la route). Dans ce
 /// cas l'appelant ne prend aucune décision, plutôt que de décider sur une
 /// mesure qui ne teste pas le primaire.
-///
-/// La cible est l'IPv4 résolue à l'activation (`probe_target`): une route
-/// `/32` ne peut pas désigner un nom d'hôte.
 fn probe_primary(target: &str, config: &FailoverConfig) -> Option<bool> {
     if !config.enabled {
         return None;
     }
 
-    let target = probe_host(config, target);
     let gateway = config.primary_gateway.as_deref()?;
     if gateway.trim().is_empty() || gateway == "N/A" {
         if !WARN_GATEWAY_MISSING.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -431,18 +622,38 @@ fn probe_primary(target: &str, config: &FailoverConfig) -> Option<bool> {
         gateway: Some(gateway.to_string()),
     };
 
-    match network::ping_via_interface(target, &route) {
-        Ok(res) => Some(res.reachable),
-        Err(e) => {
-            // Route impossible à poser: le primaire est considéré injoignable,
-            // ce qui conduit à une bascule après FAILOVER_THRESHOLD ticks.
+    let targets = config.targets_for(target);
+    let probes = network::probe_targets_via(&route, &targets);
+
+    if let Some(reachable) = link_reachable(&probes) {
+        let previous = match LAST_PROBE_VERDICT.load(Ordering::Relaxed) {
+            1 => Some(true),
+            2 => Some(false),
+            _ => None,
+        };
+
+        if let Some(message) = verdict_transition(previous, reachable) {
             logger::log_file(&format!(
-                "ERROR sonde primaire (if {}): {:#}",
-                config.primary_index, e
+                "{message} (if {}, [{}])",
+                config.primary_index,
+                probe_summary(&probes)
             ));
-            Some(false)
         }
+
+        LAST_PROBE_VERDICT.store(if reachable { 1 } else { 2 }, Ordering::Relaxed);
+        return Some(reachable);
     }
+
+    // Aucune cible mesurée (route impossible à épingler, cibles invalides):
+    // même politique qu'avant, une sonde impossible vaut primaire
+    // injoignable, sinon une panne de `route.exe` empêcherait à jamais le
+    // failover de fonctionner.
+    LAST_PROBE_VERDICT.store(0, Ordering::Relaxed);
+    logger::log_file(&format!(
+        "ERROR sonde primaire (if {}): aucune cible mesurable parmi {targets:?}",
+        config.primary_index
+    ));
+    Some(false)
 }
 
 // ─── Boucle de monitoring ─────────────────────────────────────────
@@ -492,12 +703,15 @@ pub fn start_monitor(
                 force_adapter_refresh = true;
             }
 
+            // `failover` n'est pas lu ici: le monitor travaille sur l'état
+            // failover publié, que les commandes Tauri mettent à jour.
             let Settings {
                 interval_secs,
                 ping_target,
                 adapter_refresh_secs,
                 usb_tether_auto,
                 adb_path,
+                ..
             } = settings.read().await.clone().validated();
 
             let refresh_interval = (adapter_refresh_secs / interval_secs).max(1);
@@ -1193,6 +1407,7 @@ mod tests {
             speed: "N/A".to_string(),
             description: description.to_string(),
             is_connected: status == "Up",
+            is_virtual: false,
         }
     }
 
@@ -1242,21 +1457,160 @@ mod tests {
         assert_eq!(r.observe(false), ReachabilityChange::Offline);
     }
 
+    fn probe(target: &str, icmp: Option<bool>, tcp: Option<bool>) -> network::TargetProbe {
+        network::TargetProbe {
+            target: target.to_string(),
+            icmp,
+            tcp,
+        }
+    }
+
     #[test]
-    fn sonde_utilise_la_cible_resolue() {
-        let mut config = FailoverConfig {
+    fn cible_qui_filtre_l_icmp_reste_joignable() {
+        // Cas qui provoquait les fausses bascules: la cible répond en TCP 443
+        // mais ignore l'ICMP.
+        let probes = vec![probe("1.1.1.1", Some(false), Some(true))];
+
+        assert_eq!(link_reachable(&probes), Some(true));
+    }
+
+    #[test]
+    fn une_seule_mesure_suffit_a_conclure() {
+        // ICMP répondu: le TCP n'est même pas lancé.
+        let probes = vec![probe("1.1.1.1", Some(true), None)];
+
+        assert_eq!(link_reachable(&probes), Some(true));
+    }
+
+    #[test]
+    fn cible_joignable_minoritaire_ne_bascule_pas() {
+        // Cible interne de l'utilisateur joignable, deux résolveurs publics
+        // bloqués par un filtrage d'entreprise: un vote majoritaire simple
+        // condamnerait ce primaire sain.
+        let probes = vec![
+            probe("10.0.0.9", Some(true), None),
+            probe("1.1.1.1", Some(false), Some(false)),
+            probe("8.8.8.8", Some(false), Some(false)),
+        ];
+
+        assert_eq!(link_reachable(&probes), Some(true));
+    }
+
+    #[test]
+    fn toutes_les_cibles_muettes_basculent() {
+        let probes = vec![
+            probe("1.1.1.1", Some(false), Some(false)),
+            probe("8.8.8.8", Some(false), Some(false)),
+        ];
+
+        assert_eq!(link_reachable(&probes), Some(false));
+    }
+
+    #[test]
+    fn aucune_mesure_laisse_la_decision_en_suspens() {
+        // Route impossible à épingler: aucune mesure, donc pas de décision.
+        let probes = vec![probe("1.1.1.1", None, None)];
+
+        assert_eq!(link_reachable(&probes), None);
+        assert_eq!(link_reachable(&[]), None);
+    }
+
+    #[test]
+    fn journal_une_ligne_par_transition_de_sonde() {
+        assert_eq!(
+            verdict_transition(None, false),
+            Some("Sonde primaire: aucune cible joignable")
+        );
+        assert_eq!(
+            verdict_transition(Some(true), false),
+            Some("Sonde primaire: aucune cible joignable")
+        );
+        assert_eq!(verdict_transition(Some(false), false), None);
+        assert_eq!(
+            verdict_transition(Some(false), true),
+            Some("Sonde primaire: de nouveau joignable")
+        );
+        assert_eq!(verdict_transition(Some(true), true), None);
+        assert_eq!(verdict_transition(None, true), None);
+    }
+
+    #[test]
+    fn sonde_suspendue_sans_passerelle_ou_desactivee() {
+        // Câblage de bout en bout, sans réseau: les deux sorties anticipées de
+        // probe_primary ne doivent rien mesurer du tout.
+        let mut config = failover_config();
+        config.primary_gateway = None;
+        assert_eq!(probe_primary("1.1.1.1", &config), None);
+
+        config.primary_gateway = Some("192.168.1.1".to_string());
+        config.enabled = false;
+        assert_eq!(probe_primary("1.1.1.1", &config), None);
+    }
+
+    #[test]
+    fn resume_des_mesures_par_cible() {
+        // Une bascule doit être explicable dans le journal.
+        let probes = vec![
+            probe("1.1.1.1", Some(true), None),
+            probe("8.8.8.8", Some(false), Some(false)),
+        ];
+
+        assert_eq!(
+            probe_summary(&probes),
+            "1.1.1.1(icmp ok, tcp -), 8.8.8.8(icmp ko, tcp ko)"
+        );
+    }
+
+    #[test]
+    fn liste_de_cibles_completee_et_sans_doublon() {
+        assert_eq!(probe_list(&[], "1.1.1.1"), vec!["1.1.1.1", "8.8.8.8"]);
+
+        // La cible de l'utilisateur passe en premier, les secours complètent.
+        assert_eq!(
+            probe_list(&["9.9.9.9".to_string()], ""),
+            vec!["9.9.9.9", "1.1.1.1", "8.8.8.8"]
+        );
+
+        // Une cible déjà présente n'est pas doublée.
+        assert_eq!(
+            probe_list(&["8.8.8.8".to_string()], "1.1.1.1"),
+            vec!["8.8.8.8", "1.1.1.1"]
+        );
+
+        // Jamais plus de trois cibles.
+        assert_eq!(
+            probe_list(&["9.9.9.9".to_string(), "1.0.0.1".to_string()], ""),
+            vec!["9.9.9.9", "1.0.0.1", "1.1.1.1"]
+        );
+    }
+
+    #[test]
+    fn cibles_completees_depuis_la_cible_du_tick() {
+        // Configuration sans cibles persistées (écrite avant ce champ): la
+        // cible du tick sert de départ, les secours complètent.
+        let config = FailoverConfig {
             enabled: true,
-            probe_target: "1.1.1.1".to_string(),
             ..Default::default()
         };
 
-        // La cible du réglage peut être un nom d'hôte: la sonde doit utiliser
-        // l'IPv4 résolue, seule adresse acceptable pour une route /32.
-        assert_eq!(probe_host(&config, "dns.google"), "1.1.1.1");
+        assert_eq!(
+            config.targets_for("10.0.0.9"),
+            vec!["10.0.0.9", "1.1.1.1", "8.8.8.8"]
+        );
+    }
 
-        // Configuration héritée (pas de champ): repli sur la cible du tick.
-        config.probe_target.clear();
-        assert_eq!(probe_host(&config, "1.1.1.1"), "1.1.1.1");
+    #[test]
+    fn liste_persistee_prime_sur_le_repli() {
+        let config = FailoverConfig {
+            enabled: true,
+            probe_targets: vec!["9.9.9.9".to_string()],
+            ..Default::default()
+        };
+
+        assert_eq!(
+            config.targets_for("10.0.0.9").first().map(String::as_str),
+            Some("9.9.9.9")
+        );
     }
 
     #[test]
@@ -1295,6 +1649,7 @@ mod tests {
             speed: "N/A".to_string(),
             description: "desc".to_string(),
             is_connected: true,
+            is_virtual: false,
         }
     }
 
@@ -1352,5 +1707,125 @@ mod tests {
         assert!(s.reachable);
         assert!(s.status_known);
         assert_eq!(s.latency_ms, Some(12));
+    }
+
+    fn failover_config() -> FailoverConfig {
+        FailoverConfig {
+            enabled: true,
+            primary_index: 7,
+            secondary_index: 12,
+            primary_name: "Wi-Fi".to_string(),
+            secondary_name: "Ethernet".to_string(),
+            primary_gateway: Some("192.168.1.1".to_string()),
+            primary_ip: Some("192.168.1.20".to_string()),
+            probe_targets: vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()],
+        }
+    }
+
+    #[test]
+    fn redemarrage_en_pleine_bascule_reprend_la_bascule() {
+        // L'app est tuée pendant une bascule: la table de routage garde
+        // secondaire=10 et primaire=100. `run()` repartait pourtant d'un
+        // MonitorState::default(), donc `is_failed_over = false` et l'UI
+        // affichait « aucun failover » alors que le routage restait basculé.
+        let redemarrage = FailoverState {
+            config: failover_config(),
+            ..Default::default()
+        };
+        assert!(!redemarrage.is_failed_over, "etat par defaut au demarrage");
+
+        let (restored, message) = reconcile_failover(
+            redemarrage,
+            Some(network::METRIC_SECONDARY),
+            Some(network::METRIC_PRIMARY),
+        );
+
+        assert!(
+            restored.is_failed_over,
+            "la bascule doit survivre au redemarrage"
+        );
+        assert_eq!(restored.config.secondary_name, "Ethernet");
+
+        let message = message.expect("l'ecart doit etre journalise");
+        assert!(
+            message.contains("12"),
+            "le journal doit nommer le secondaire: {message}"
+        );
+    }
+
+    #[test]
+    fn redemarrage_sur_metriques_nominales_ne_reaffiche_pas_de_bascule() {
+        let redemarrage = FailoverState {
+            config: failover_config(),
+            ..Default::default()
+        };
+
+        let (state, message) = reconcile_failover(
+            redemarrage,
+            Some(network::METRIC_PRIMARY),
+            Some(network::METRIC_SECONDARY),
+        );
+
+        assert!(!state.is_failed_over);
+        assert!(message.is_none(), "rien a signaler: {message:?}");
+    }
+
+    #[test]
+    fn metriques_inattendues_signalees_sans_deviner_l_etat() {
+        let redemarrage = FailoverState {
+            config: failover_config(),
+            ..Default::default()
+        };
+
+        let (state, message) = reconcile_failover(redemarrage, Some(5), None);
+
+        assert!(!state.is_failed_over);
+        assert!(
+            message.is_some(),
+            "des metriques inconnues doivent etre signalees"
+        );
+    }
+
+    #[test]
+    fn failover_desactive_ignore_la_table_de_routage() {
+        let mut config = failover_config();
+        config.enabled = false;
+        let redemarrage = FailoverState {
+            config,
+            ..Default::default()
+        };
+
+        let (state, message) = reconcile_failover(
+            redemarrage,
+            Some(network::METRIC_SECONDARY),
+            Some(network::METRIC_PRIMARY),
+        );
+
+        assert!(!state.is_failed_over);
+        assert!(message.is_none());
+    }
+
+    #[test]
+    fn settings_conserve_la_configuration_failover() {
+        let settings = Settings {
+            failover: failover_config(),
+            ..Settings::default()
+        };
+
+        let relu: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+
+        assert!(relu.failover.enabled);
+        assert_eq!(relu.failover.secondary_index, 12);
+        assert_eq!(relu.failover.probe_targets, vec!["1.1.1.1", "8.8.8.8"]);
+    }
+
+    #[test]
+    fn settings_sans_failover_restent_lisibles() {
+        // Fichier ecrit avant la persistance du failover.
+        let legacy = r#"{"interval_secs":5,"ping_target":"1.1.1.1","adapter_refresh_secs":30}"#;
+        let relu: Settings = serde_json::from_str(legacy).unwrap();
+
+        assert!(!relu.failover.enabled);
     }
 }

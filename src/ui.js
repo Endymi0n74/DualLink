@@ -31,13 +31,6 @@ const STATUS_UP = 'Up';
 const LOG_POLL_MS = 10000;
 const CANVAS_W = 500;
 const CANVAS_H = 120;
-// Adaptateurs qui ne portent pas une connexion internet réelle: les choisir
-// comme primaire/secondaire appliquerait des métriques à un commutateur
-// virtuel (Hyper-V, VMware, VPN).
-const VIRTUAL_ADAPTER_MARKERS = [
-  'virtual', 'vmware', 'hyper-v', 'vethernet', 'loopback',
-  'openvpn', 'tap-windows', 'wireguard', 'bluetooth'
-];
 let latencyHistory = [];
 let appVersion = '';
 // Élévation du processus: statique par session. `true` par défaut pour ne
@@ -106,11 +99,6 @@ function adapterLatency(name) {
   return mon.latency_ms;
 }
 
-function isModeEligible(adapter) {
-  const haystack = ((adapter.name || '') + ' ' + (adapter.description || '')).toLowerCase();
-  return !VIRTUAL_ADAPTER_MARKERS.some(marker => haystack.includes(marker));
-}
-
 // Connectivité affichée. `internet_known` distingue « pas encore mesuré » de
 // « hors ligne »: au démarrage, afficher « Déconnecté » était faux.
 function connectivity() {
@@ -173,18 +161,22 @@ function failoverSignature() {
   if (!failoverState || !failoverState.config) return 'none';
   const c = failoverState.config;
   return [c.enabled, failoverState.is_failed_over, failoverState.failover_count,
-    c.primary_name, c.secondary_name].join('|');
+    c.primary_name, c.secondary_name, (c.probe_targets || []).join(',')].join('|');
 }
 
 function renderFailoverBanner() {
   if (!failoverState || !failoverState.config || !failoverState.config.enabled) return '';
   const active = failoverState.is_failed_over;
+  // Les cibles sondées sont montrées: deux adresses publiques interrogées
+  // toutes les 5 s ne doivent pas être invisibles pour l'utilisateur.
+  const probes = (failoverState.config.probe_targets || []).map(escapeHtml).join(', ');
   return '<div class="failover-banner ' + (active ? 'failover-active' : 'failover-standby') + '">'
     + '<span class="failover-banner-icon">' + (active ? '⚡' : '🛡️') + '</span>'
     + '<span class="failover-banner-text">'
     + (active
       ? '⚠️ FAILOVER ACTIF — Bascule sur ' + (failoverState.config.secondary_name || 'secondary')
       : '✅ Failover en standby — ' + (failoverState.config.primary_name || 'primary') + ' actif')
+    + (probes ? ' · sondes ' + probes : '')
     + '</span>'
     + '<span class="failover-banner-count">Switches: ' + (failoverState.failover_count || 0) + '</span>'
     + '<button class="btn btn-sm btn-danger" id="btn-disable-failover">Désactiver</button>'
@@ -262,7 +254,7 @@ export function render() {
     status.innerHTML = '<div class="status-bar-left" id="status-bar-content">' + renderStatus() + '</div>';
     app.appendChild(status);
 
-    const eligible = adapters.filter(a => a.status === STATUS_UP && isModeEligible(a)).length;
+    const eligible = adapters.filter(a => a.status === STATUS_UP && !a.is_virtual).length;
     const actions = document.createElement('div');
     actions.className = 'actions-bar';
     actions.innerHTML = '<button class="btn" id="btn-refresh"><span>🔄</span> Actualiser</button>'
@@ -783,7 +775,7 @@ function bindEvents() {
   on('btn-apply', async () => {
     // Les cartes Up incluent les commutateurs virtuels (Hyper-V, VMware,
     // VPN): appliquer une métrique dessus ne route aucun trafic.
-    const active = adapters.filter(a => a.status === STATUS_UP && isModeEligible(a));
+    const active = adapters.filter(a => a.status === STATUS_UP && !a.is_virtual);
     if (active.length < 2) {
       showToast('⚠️ Il faut au moins 2 cartes réseau physiques actives', 'error');
       return;

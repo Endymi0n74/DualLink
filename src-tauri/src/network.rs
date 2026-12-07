@@ -68,6 +68,12 @@ pub struct NetworkAdapter {
     pub speed: String,
     pub description: String,
     pub is_connected: bool,
+    /// Vrai quand Windows ne voit pas de carte physique derrière: VPN,
+    /// commutateur Hyper-V, loopback. La carte reste listée, mais elle ne
+    /// peut pas porter le mode appliqué. `#[serde(default)]` pour rester
+    /// lisible par un payload antérieur au champ.
+    #[serde(default)]
+    pub is_virtual: bool,
 }
 
 /// Result of a connectivity test
@@ -481,31 +487,29 @@ pub fn cleanup_stale_test_routes(target: &str) -> Result<u64> {
     Ok(count)
 }
 
-/// Ping `target` en forçant le passage par `route`.
+/// Pose la route hôte, exécute `measure` sous cette route, puis la retire.
 ///
-/// La route est épinglée avant le ping et retirée après, quelle que soit
-/// l'issue. Si l'épinglage échoue, on se replie sur `ping -S` (voir
-/// `ping_via_interface_lenient`).
-pub fn ping_via_interface(target: &str, route: &RouteTarget) -> Result<ConnectivityResult> {
-    if !is_valid_ping_target(target) {
-        return Err(anyhow!("Invalid ping target '{target}'"));
+/// `Ok(None)` quand les paramètres ne permettent aucune mesure (passerelle
+/// absente ou invalide): l'appelant décide si c'est une erreur ou un état
+/// inconnu. `Err` seulement quand la route est impossible à poser, ce qui
+/// distingue un problème de droits d'un échec réseau.
+fn with_pinned_route<T>(
+    route: &RouteTarget,
+    target: &str,
+    measure: impl FnOnce(Option<&str>) -> T,
+) -> Result<Option<T>> {
+    let gateway = route.gateway.as_deref().unwrap_or("").trim();
+    if gateway.is_empty() || gateway == "N/A" || !validate_gateway(gateway) {
+        return Ok(None);
     }
 
-    let gateway = route.gateway.as_deref().unwrap_or("").trim();
     let source_ip = route
         .source_ip
         .as_deref()
         .filter(|s| !s.is_empty() && *s != "N/A");
 
-    if gateway.is_empty() || gateway == "N/A" || !validate_gateway(gateway) {
-        return Err(anyhow!(
-            "No usable default gateway on interface {}",
-            route.interface_index
-        ));
-    }
-
     pin_route_via(target, route.interface_index, gateway)?;
-    let result = ping_host(target, PING_TIMEOUT_MS, source_ip);
+    let value = measure(source_ip);
 
     // Le retrait est toujours tenté: une route laissée en place fausserait
     // toutes les mesures suivantes, y compris le ping global du monitor.
@@ -516,7 +520,28 @@ pub fn ping_via_interface(target: &str, route: &RouteTarget) -> Result<Connectiv
         ));
     }
 
-    result
+    Ok(Some(value))
+}
+
+/// Ping `target` en forçant le passage par `route`.
+///
+/// La route est épinglée avant le ping et retirée après, quelle que soit
+/// l'issue. Si l'épinglage échoue, on se replie sur `ping -S` (voir
+/// `ping_via_interface_lenient`).
+pub fn ping_via_interface(target: &str, route: &RouteTarget) -> Result<ConnectivityResult> {
+    if !is_valid_ping_target(target) {
+        return Err(anyhow!("Invalid ping target '{target}'"));
+    }
+
+    with_pinned_route(route, target, |source_ip| {
+        ping_host(target, PING_TIMEOUT_MS, source_ip)
+    })?
+    .ok_or_else(|| {
+        anyhow!(
+            "No usable default gateway on interface {}",
+            route.interface_index
+        )
+    })?
 }
 
 /// Sonde `target` via `route`, avec repli sur `ping -S` si l'épinglage échoue.
@@ -582,12 +607,146 @@ pub fn probe_routes(target: &str, routes: &[RouteTarget]) -> Vec<(u32, Connectiv
         .collect()
 }
 
+// ── Sondes multi-cibles (ICMP + TCP 443) ─────────────────────────
+
+/// Port du handshake de sonde: accepté par les résolveurs publics.
+const PROBE_TCP_PORT: u16 = 443;
+/// Délai du handshake TCP: au-delà, la cible est jugée muette. Généreux à
+/// dessein: une liaison 4G saturée dépasse 500 ms sans être en panne.
+const PROBE_TCP_TIMEOUT_MS: u64 = 800;
+
+/// Mesures brutes d'une cible.
+///
+/// `None` signifie « mesure impossible » (route non posable, cible invalide),
+/// pas « en échec »: la majorité doit pouvoir ignorer un trou de mesure sans
+/// le compter comme une panne.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetProbe {
+    pub target: String,
+    pub icmp: Option<bool>,
+    pub tcp: Option<bool>,
+}
+
+/// Sonde chaque cible via l'interface de `route`: ICMP, puis TCP 443 si
+/// l'ICMP n'a pas répondu.
+///
+/// Le second protocole couvre les réseaux qui filtrent l'ICMP: une cible qui
+/// ignore le ping mais accepte le handshake reste joignable, donc ne provoque
+/// pas de bascule. Chaque cible garde sa propre route hôte `/32`: sans elle,
+/// la mesure suivrait la route par défaut, donc l'autre interface.
+pub fn probe_targets_via(route: &RouteTarget, targets: &[String]) -> Vec<TargetProbe> {
+    targets
+        .iter()
+        .map(|target| probe_target_via(route, target))
+        .collect()
+}
+
+/// Mesure une cible sous une route épinglée.
+fn probe_target_via(route: &RouteTarget, target: &str) -> TargetProbe {
+    let mut probe = TargetProbe {
+        target: target.to_string(),
+        icmp: None,
+        tcp: None,
+    };
+
+    // Une route hôte `/32` exige une adresse numérique: un nom d'hôte
+    // échouerait à `route.exe` à chaque tick, sans rien mesurer.
+    if target.parse::<std::net::Ipv4Addr>().is_err() || !is_valid_ping_target(target) {
+        return probe;
+    }
+
+    match with_pinned_route(route, target, |source_ip| {
+        let icmp = ping_host(target, PING_TIMEOUT_MS, source_ip)
+            .ok()
+            .map(|res| res.reachable);
+
+        // Le TCP ne sert que quand l'ICMP s'est tu: l'inverse (ping réussi,
+        // handshake en plus) coûtait une connexion par cible et par tick sans
+        // changer le verdict.
+        let tcp = match icmp {
+            Some(true) => None,
+            _ => Some(tcp_probe(target, PROBE_TCP_PORT)),
+        };
+
+        (icmp, tcp)
+    }) {
+        Ok(Some((icmp, tcp))) => {
+            probe.icmp = icmp;
+            probe.tcp = tcp;
+        }
+        Ok(None) => {}
+        Err(e) => logger::log_file(&format!(
+            "WARN sonde '{target}': route epinglee impossible sur if {} ({e:#})",
+            route.interface_index
+        )),
+    }
+
+    probe
+}
+
+/// Handshake TCP vers `target:port`, exécuté sous la route épinglée.
+fn tcp_probe(target: &str, port: u16) -> bool {
+    let socket = match format!("{target}:{port}").parse::<std::net::SocketAddr>() {
+        Ok(socket) => socket,
+        Err(_) => return false,
+    };
+
+    tcp_outcome(std::net::TcpStream::connect_timeout(
+        &socket,
+        std::time::Duration::from_millis(PROBE_TCP_TIMEOUT_MS),
+    ))
+}
+
+/// Un refus (RST) prouve que l'hôte a répondu: le chemin fonctionne.
+///
+/// Seul compte le fait d'avoir atteint la cible, pas le service: une cible
+/// qui refuse le 443 reste joignable par le primaire.
+fn tcp_outcome<T>(result: std::io::Result<T>) -> bool {
+    match result {
+        Ok(_) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::ConnectionRefused,
+    }
+}
+
 // ── Gestion des adaptateurs ──────────────────────────────────────
+
+/// Décide si un adaptateur est virtuel d'après `Get-NetAdapter`.
+///
+/// `Virtual` marque les VPN et commutateurs; `HardwareInterface` couvre les
+/// pilotes qui ne se déclarent pas virtuels. Un champ absent ne prouve rien:
+/// une carte physique doit rester éligible.
+fn is_virtual_adapter(declared_virtual: Option<bool>, hardware: Option<bool>) -> bool {
+    declared_virtual == Some(true) || hardware == Some(false)
+}
+
+/// Traduit un objet `Get-NetAdapter` en `NetworkAdapter`.
+///
+/// Le nom n'entre pas dans la décision: un VPN peut s'appeler « Ethernet 2 »
+/// et une carte physique porter « Virtual ». Seuls les champs Windows font foi.
+fn parse_adapter(v: &serde_json::Value) -> NetworkAdapter {
+    let status = v["Status"].as_str().unwrap_or("Unknown").to_string();
+    let is_connected = status == "Up";
+    let is_virtual = is_virtual_adapter(v["Virtual"].as_bool(), v["HardwareInterface"].as_bool());
+
+    NetworkAdapter {
+        name: v["Name"].as_str().unwrap_or("Unknown").to_string(),
+        interface_index: v["ifIndex"].as_u64().unwrap_or(0) as u32,
+        status,
+        mac_address: v["MacAddress"].as_str().unwrap_or("N/A").to_string(),
+        speed: v["LinkSpeed"].as_str().unwrap_or("N/A").to_string(),
+        description: v["InterfaceDescription"]
+            .as_str()
+            .unwrap_or("Unknown")
+            .to_string(),
+        is_connected,
+        is_virtual,
+    }
+}
 
 /// List all network adapters
 pub fn list_adapters() -> Result<Vec<NetworkAdapter>> {
     let ps_script = r#"
-        Get-NetAdapter | Select-Object Name, ifIndex, Status, MacAddress, LinkSpeed, InterfaceDescription |
+        Get-NetAdapter | Select-Object Name, ifIndex, Status, MacAddress, LinkSpeed, InterfaceDescription, Virtual, HardwareInterface |
         ConvertTo-Json -Compress
     "#;
 
@@ -607,31 +766,7 @@ pub fn list_adapters() -> Result<Vec<NetworkAdapter>> {
     let raw: Vec<serde_json::Value> =
         serde_json::from_str(&json_str).context("Failed to parse adapter list JSON")?;
 
-    let adapters = raw
-        .into_iter()
-        .map(|v| {
-            let name = v["Name"].as_str().unwrap_or("Unknown").to_string();
-            let interface_index = v["ifIndex"].as_u64().unwrap_or(0) as u32;
-            let status = v["Status"].as_str().unwrap_or("Unknown").to_string();
-            let mac_address = v["MacAddress"].as_str().unwrap_or("N/A").to_string();
-            let speed = v["LinkSpeed"].as_str().unwrap_or("N/A").to_string();
-            let description = v["InterfaceDescription"]
-                .as_str()
-                .unwrap_or("Unknown")
-                .to_string();
-            let is_connected = status == "Up";
-
-            NetworkAdapter {
-                name,
-                interface_index,
-                status,
-                mac_address,
-                speed,
-                description,
-                is_connected,
-            }
-        })
-        .collect();
+    let adapters = raw.iter().map(parse_adapter).collect();
 
     Ok(adapters)
 }
@@ -1060,6 +1195,56 @@ mod tests {
     }
 
     #[test]
+    fn refus_tcp_prouve_que_l_hote_repond() {
+        // Connexion établie ou refusée: la cible a répondu.
+        assert!(tcp_outcome(Ok(())));
+        assert!(tcp_outcome::<()>(Err(std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused
+        ))));
+
+        // Délai ou réseau injoignable: aucune preuve que la cible vit.
+        assert!(!tcp_outcome::<()>(Err(std::io::Error::from(
+            std::io::ErrorKind::TimedOut
+        ))));
+        assert!(!tcp_outcome::<()>(Err(std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset
+        ))));
+    }
+
+    #[test]
+    fn cible_non_numerique_ne_produit_aucune_mesure() {
+        // Une route /32 ne peut pas viser un nom d'hôte: aucune tentative
+        // n'est faite, donc pas de route.exe lancé ni de WARN par tick.
+        let route = RouteTarget {
+            interface_index: 1,
+            source_ip: None,
+            gateway: Some("192.168.1.1".to_string()),
+        };
+
+        let probes = probe_targets_via(&route, &["dns.google".to_string()]);
+
+        assert_eq!(probes[0].icmp, None);
+        assert_eq!(probes[0].tcp, None);
+    }
+
+    #[test]
+    fn sonde_sans_passerelle_ne_produit_aucune_mesure() {
+        // Sans passerelle, la route /32 est impossible: aucune mesure, et
+        // surtout aucun processus lance (le test ne touche pas au reseau).
+        let route = RouteTarget {
+            interface_index: 1,
+            source_ip: None,
+            gateway: None,
+        };
+
+        let probes = probe_targets_via(&route, &["1.1.1.1".to_string()]);
+
+        assert_eq!(probes.len(), 1);
+        assert_eq!(probes[0].icmp, None);
+        assert_eq!(probes[0].tcp, None);
+    }
+
+    #[test]
     fn cible_ping_valide_refuse_metacaracteres() {
         assert!(is_valid_ping_target("8.8.8.8"));
         assert!(is_valid_ping_target("dns.google"));
@@ -1069,5 +1254,60 @@ mod tests {
         assert!(!is_valid_ping_target("a\"b"));
         assert!(!is_valid_ping_target("a;b"));
         assert!(!is_valid_ping_target("$(whoami)"));
+    }
+
+    #[test]
+    fn vpn_au_nom_de_carte_physique_reste_virtuel() {
+        // Bug: un VPN nommé « Ethernet 2 » passait pour une carte physique,
+        // car la décision cherchait des mots-clés dans le nom.
+        let vpn = serde_json::json!({
+            "Name": "Ethernet 2",
+            "ifIndex": 7,
+            "Status": "Up",
+            "MacAddress": "00-11-22-33-44-55",
+            "LinkSpeed": "1 Gbps",
+            "InterfaceDescription": "Realtek PCIe GbE Family Controller",
+            "Virtual": true,
+            "HardwareInterface": false
+        });
+
+        let adapter = parse_adapter(&vpn);
+
+        assert!(adapter.is_virtual);
+        assert!(adapter.is_connected);
+    }
+
+    #[test]
+    fn carte_physique_au_nom_piege_reste_eligible() {
+        // Symétrique: une vraie carte dont le nom contient « Virtual » ne
+        // doit pas être écartée.
+        let card = serde_json::json!({
+            "Name": "Virtual Ethernet",
+            "ifIndex": 3,
+            "Status": "Up",
+            "MacAddress": "AA-BB-CC-DD-EE-FF",
+            "LinkSpeed": "866 Mbps",
+            "InterfaceDescription": "Intel(R) Wi-Fi 6 AX201 160MHz",
+            "Virtual": false,
+            "HardwareInterface": true
+        });
+
+        let adapter = parse_adapter(&card);
+
+        assert!(!adapter.is_virtual);
+    }
+
+    #[test]
+    fn champs_absents_ne_decident_pas_du_virtuel() {
+        // Une propriété manquante (Windows ancien) ne doit pas écarter une
+        // carte: seule une valeur explicite tranche.
+        assert!(!is_virtual_adapter(None, None));
+        assert!(!is_virtual_adapter(None, Some(true)));
+        assert!(!is_virtual_adapter(Some(false), None));
+
+        // Les deux champs qui font foi.
+        assert!(is_virtual_adapter(Some(true), Some(true)));
+        assert!(is_virtual_adapter(Some(false), Some(false)));
+        assert!(is_virtual_adapter(None, Some(false)));
     }
 }
