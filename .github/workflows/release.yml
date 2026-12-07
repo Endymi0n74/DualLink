@@ -46,11 +46,11 @@ jobs:
         with:
           workspaces: src-tauri
 
-      - name: Install frontend dependencies
-        run: npm install
-
       - name: Check version consistency
         run: npm run check:versions
+
+      - name: Install frontend dependencies
+        run: npm install
 
       # Garde-fou : `cargo clippy -D warnings` doit passer avant toute
       # publication. Le crate ne compile que si `frontendDist` (../dist)
