@@ -268,6 +268,13 @@ cd dualink && npm run tauri:build
 - CI run 40902420943 réussie (build 3 min 05, release 16 s), trois artefacts: NSIS 2,36 Mio, MSI 3,52 Mio, ZIP portable 3,10 Mio. Publiée: [release v1.3.5](https://github.com/Endymi0n74/DualLink/releases/tag/v1.3.5), marquée *Latest*.
 - Reste: la *notice* `ubuntu-latest will migrate to Ubuntu 26` (information runner, pas un avertissement du projet).
 
+## 📦 Release v1.3.6 (2026-12-07)
+- **Contenu**: persistance du failover (`settings.json`, réalignement au démarrage sur les métriques réelles), sondes multi-cibles (2 à 3 adresses, ICMP puis TCP 443, une cible joignable suffit), détection des cartes virtuelles par `Virtual`/`HardwareInterface`.
+- Version synchronisée dans les six fichiers de métadonnées (`app.manifest`: `1.3.6.0`) + badges README FR/EN; entrée `1.3.6` en tête de `CHANGELOG.md`.
+- Vérifications avant tag: 66 tests, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `npm run build` (26,62 kB).
+- CI run 47784968578 réussie (build 7 min 09, release 15 s), trois artefacts: NSIS 2,25 Mio, MSI 3,35 Mio, ZIP portable 2,95 Mio. Publiée: [release v1.3.6](https://github.com/Endymi0n74/DualLink/releases/tag/v1.3.6), marquée *Latest*.
+- Rien vérifié en réel dans l'app (élévation + table de routage): le trajet IPC/UI et le bouton Appliquer n'ont pas été exercés.
+
 ## 📦 Release v1.3.4 (2026-10-29)
 - **Release de documentation**: aucun changement de code depuis la v1.3.3, binaires fonctionnellement identiques. Publiée à la demande explicite de l'utilisateur, pour disposer d'un journal des versions et d'un seul téléchargement par plateforme.
 - `CHANGELOG.md` créé (v1.2.0 → v1.3.4, sections Ajouté/Corrigé/Retiré/Modifié); README FR/EN: badge 1.3.4 et lien `CHANGELOG.md`.

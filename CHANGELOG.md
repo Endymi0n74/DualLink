@@ -26,6 +26,11 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), ver
 - README FR/EN : « Load Balancing » décrit comme une répartition de priorité (une destination
   suit une seule interface), note sur l'élévation UAC, icônes de l'en-tête.
 
+### Vérifié
+
+- Run CI `47784968578` (tag `v1.3.6`) : build Windows réussi en 7 min 09, release en 15 s, trois
+  artefacts publiés (NSIS 2,25 Mio, MSI 3,35 Mio, ZIP portable 2,95 Mio), release marquée *Latest*.
+
 ## [1.3.5] — 2026-10-29
 
 Outillage de publication. **Aucun changement de code** : binaire fonctionnellement identique à la
