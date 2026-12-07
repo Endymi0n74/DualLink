@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      # Le script n'utilise que les modules Node natifs: le contrôle de version
+      # n'a besoin d'aucune dépendance. `npm ci` valide ensuite le lock.
+      - name: Check version consistency
+        run: npm run check:versions
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      # `frontendDist` (../dist) doit exister pour compiler le crate; un
+      # placeholder suffit, ce workflow ne construit pas le frontend.
+      - name: Create frontend placeholder
+        shell: bash
+        run: |
+          mkdir -p dist
+          [ -f dist/index.html ] || printf '<!doctype html><title>placeholder</title>' > dist/index.html
+
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+
+      - name: Clippy (zéro avertissement)
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+
+      # `clippy` a déjà récupéré les dépendances: `--offline` vérifie qu'aucune
+      # nouvelle n'est nécessaire.
+      - name: Run Rust tests
+        run: cargo test --offline --manifest-path src-tauri/Cargo.toml

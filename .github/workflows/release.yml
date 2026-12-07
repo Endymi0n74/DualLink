@@ -40,19 +40,24 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
 
-      # Avant `npm install`: npm réécrit la version racine du lock, ce qui
-      # masquerait une dérive que ce contrôle doit justement voir.
+      # Avant l'installation: le contrôle doit voir le lock tel qu'il est
+      # versionné, pas après une éventuelle réécriture par npm.
       - name: Check version consistency
         run: npm run check:versions
 
       - name: Install frontend dependencies
-        run: npm install
+        run: npm ci
+
+      - name: Check Rust formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
 
       # Garde-fou : `cargo clippy -D warnings` doit passer avant toute
       # publication. Le crate ne compile que si `frontendDist` (../dist)
@@ -65,6 +70,11 @@ jobs:
           [ -f dist/index.html ] || printf '<!doctype html><title>placeholder</title>' > dist/index.html
           cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 
+      # `clippy` a déjà récupéré les dépendances: `--offline` vérifie qu'aucune
+      # nouvelle n'est nécessaire et que les tests passent avant le build.
+      - name: Run Rust tests
+        run: cargo test --offline --manifest-path src-tauri/Cargo.toml
+
       - name: Build Tauri app
         uses: tauri-apps/tauri-action@v0
         env:
@@ -72,6 +82,11 @@ jobs:
         with:
           tauriScript: npx tauri
 
+      # Vérifie le manifeste réellement embarqué: un build release qui perd
+      # requireAdministrator échoue ici, avant la publication.
+      - name: Check UAC manifest
+        shell: pwsh
+        run: ./scripts/check-uac-manifest.ps1 -Exe src-tauri/target/release/duallink.exe
 
       # Le nom du ZIP est dérivé du tag (v1.1.0 -> DualLink_1.1.0_x64-portable.zip).
       # Il était codé en dur sur 1.0.0: depuis la release v1.0.1, chaque version
