@@ -3,9 +3,7 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions selon
 [SemVer](https://semver.org/lang/fr/). Fenêtre Windows uniquement.
 
-## [Non publié]
-
-Sur `master`, depuis la v1.3.5.
+## [1.3.6] — 2026-12-07
 
 ### Ajouté
 
