@@ -5,15 +5,18 @@ Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), ver
 
 ## [1.3.6] — 2026-12-07
 
+Failover plus fiable après un redémarrage, sondes multi-cibles et cartes virtuelles reconnues par
+Windows.
+
 ### Ajouté
 
 - **Persistance du failover** : la configuration est écrite dans `settings.json` et l'état est
   réaligné au démarrage sur les métriques réellement en place. Un arrêt en pleine bascule ne
   repart plus en affichant « aucun failover » alors que le secondaire reste prioritaire.
-- **Sondes multi-cibles** : chaque carte est testée sur 2 à 3 adresses (cible configurée
-  complétée par des résolveurs publics), en ICMP puis en TCP 443 quand l'ICMP se tait. Une seule
-  cible joignable suffit ; la bascule n'a lieu que si toutes échouent. Le bandeau affiche les
-  cibles et le journal garde une ligne par transition.
+- **Sondes multi-cibles** : la sonde du primaire teste 2 à 3 adresses (cible configurée complétée
+  par des résolveurs publics), en ICMP puis en TCP 443 quand l'ICMP se tait. Une seule cible
+  joignable suffit ; la bascule n'a lieu que si toutes échouent. Le bandeau affiche les cibles et
+  le journal garde une ligne par transition.
 - `Agents.md` : règle d'installation immuable (tout va sous `D:\codex`, rien sous `C:\` sans
   accord explicite).
 
