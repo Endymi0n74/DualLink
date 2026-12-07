@@ -1061,31 +1061,49 @@ fn adapter_signature(adapters: &[network::NetworkAdapter]) -> String {
         .join(";")
 }
 
-/// Interfaces réellement sondables: connectées, avec une IP et une passerelle
-/// IPv4 valides.
+/// Décide si une carte doit être sondée.
 ///
-/// Un adaptateur virtuel (Hyper-V, VMware, WSL) est « Up » sans passerelle par
-/// défaut. Le sonder produisait un WARN de repli `ping -S` toutes les 30 s et
-/// un « Déconnecté » mensonger: il n'a pas de route à tester, son état reste
+/// Une carte connectée, avec une adresse IPv4 et une passerelle valides, est
+/// sondable. Le drapeau `is_virtual` n'écarte pas une carte routable: un VPN
+/// virtuel avec passerelle (pleine tunnel) était sondé avant l'unification et
+/// le reste. Une carte sans passerelle n'a rien à tester, son état reste
 /// inconnu.
+fn probe_target(
+    adapter: &network::NetworkAdapter,
+    details: &network::AdapterDetails,
+) -> Option<network::RouteTarget> {
+    if !adapter.is_connected {
+        return None;
+    }
+
+    if !network::validate_gateway(details.default_gateway.trim()) {
+        return None;
+    }
+
+    if details.ip_address.trim().is_empty() || details.ip_address == "N/A" {
+        return None;
+    }
+
+    Some(network::RouteTarget {
+        interface_index: details.interface_index,
+        source_ip: Some(details.ip_address.clone()),
+        gateway: Some(details.default_gateway.clone()),
+    })
+}
+
+/// Interfaces réellement sondables: une seule règle, `probe_target`.
 fn probe_candidates(
     adapters: &[network::NetworkAdapter],
     details: &[network::AdapterDetails],
 ) -> Vec<network::RouteTarget> {
     adapters
         .iter()
-        .filter(|a| a.is_connected)
-        .filter_map(|a| {
-            details
+        .filter_map(|adapter| {
+            let details = details
                 .iter()
-                .find(|d| d.interface_index == a.interface_index)
-        })
-        .filter(|d| network::validate_gateway(d.default_gateway.trim()))
-        .filter(|d| !d.ip_address.trim().is_empty() && d.ip_address != "N/A")
-        .map(|d| network::RouteTarget {
-            interface_index: d.interface_index,
-            source_ip: Some(d.ip_address.clone()),
-            gateway: Some(d.default_gateway.clone()),
+                .find(|d| d.interface_index == adapter.interface_index)?;
+
+            probe_target(adapter, details)
         })
         .collect()
 }
@@ -1665,6 +1683,29 @@ mod tests {
 
         assert_eq!(routes.len(), 1);
         assert_eq!(routes[0].interface_index, 1);
+    }
+
+    #[test]
+    fn carte_virtuelle_routable_reste_sondee() {
+        // Un VPN pleine tunnel est `Virtual` mais expose une passerelle:
+        // la sélection historique le sondait, l'unification le conserve.
+        let mut vpn = up_adapter("VPN", 4);
+        vpn.is_virtual = true;
+        let details = vec![details("VPN", 4, "10.8.0.2", "10.8.0.1")];
+
+        let routes = probe_candidates(&[vpn], &details);
+
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].interface_index, 4);
+    }
+
+    #[test]
+    fn carte_virtuelle_sans_passerelle_n_est_pas_sondee() {
+        let mut switch = up_adapter("vEthernet", 2);
+        switch.is_virtual = true;
+        let details = vec![details("vEthernet", 2, "172.28.32.1", "")];
+
+        assert!(probe_candidates(&[switch], &details).is_empty());
     }
 
     #[test]
