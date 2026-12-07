@@ -46,6 +46,8 @@ jobs:
         with:
           workspaces: src-tauri
 
+      # Avant `npm install`: npm réécrit la version racine du lock, ce qui
+      # masquerait une dérive que ce contrôle doit justement voir.
       - name: Check version consistency
         run: npm run check:versions
 
