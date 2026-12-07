@@ -24,7 +24,7 @@
 
 ## État courant (2026-12-07)
 
-- **Version** : 1.3.7, tag annoté `v1.3.7`, release GitHub *Latest* du 2026-12-07 (run `47810371333`).
+- **Version** : 1.3.8, release en préparation ; tag annoté `v1.3.8` à créer.
 - **17 commandes Tauri** : cartes (`list_adapters`, `enable_adapter`, `disable_adapter`,
   `configure_load_balancing`), failover (`enable_auto_failover`, `disable_auto_failover`), réglages
   (`get_settings`, `save_settings`), USB (`arm_usb_tethering`, `open_tethering_screen`, `adb_status`),
@@ -52,9 +52,10 @@
   manifeste UAC de l'exe avec `mt.exe`.
 - **Vérifications au 2026-12-07** : garde-fous locaux, CI master (`47809265511`) et release
   (`47810371333`) verts ; manifeste UAC contrôlé. CI locale du 2026-12-07 : `check:versions`,
-  `npm ci`, `lint:js`, `build`, `npm audit --omit=dev`, `fmt`, `clippy`, 103 tests verts ; YAML
+  `npm ci`, `lint:js`, `build`, `npm audit --omit=dev`, `fmt`, `clippy`, 154 tests verts ; YAML
   parsé. Node 24.23.0 + npm 11.21.3 portables rejoués : `npm ci`, `lint:js`, `build`,
-  `npm audit --omit=dev` (0) verts ; le job GitHub réel n'a pas été exécuté (pas de commit/push).
+  `npm audit --omit=dev` (0) verts ; les runs GitHub de la v1.3.8 restent à consigner dans
+  `CHANGELOG.md` après publication.
   Après les deux passes de détails, le journal write-ahead et le rendu Expert : `fmt --check`,
   `clippy -D warnings`, 154 tests Rust, `cargo build --offline`, `lint:js`, `build`, `npm test`
   (4/4) verts ; le journal synchronise son temporaire et utilise `MoveFileExW` avec écriture
@@ -116,7 +117,7 @@
   restauré). Le démarrage fait une seule lecture tolérante et restaure ce snapshot.
   `RoutingSnapshot::load()` reste la seule lecture publique ; `load_from` est `cfg(test)`, et
   `load_checked_from`/`prepare_restore_at` restent privés. 154 tests Rust, dont 44 `routing` et
-  20 `lib` ; fmt/clippy/test/build verts ; aucun commit.
+  20 `lib` ; fmt/clippy/test/build verts ; commit et release v1.3.8.
 
 ## Structure
 

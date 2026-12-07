@@ -3,6 +3,56 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions selon
 [SemVer](https://semver.org/lang/fr/). Fenêtre Windows uniquement.
 
+## [1.3.8] — 2026-12-07
+
+Fiabilité de la restauration et durcissement de l'outillage. Le comportement nominal est inchangé ;
+les cas d'erreur sont désormais visibles et les métriques d'origine survivent à un quit ou à un
+crash.
+
+### Corrigé
+
+- **Métriques d'origine perdues après un quit ou un crash** : journal write-ahead `routing.json`
+  écrit avant tout apply, synchronisé sur disque (`sync_all` puis `MoveFileExW` avec écriture
+  traversante), validé au chargement et jamais écrasé quand il est illisible. La restauration
+  couvre disable, quit et démarrage ; une carte absente garde son entrée pour retenter, et le
+  journal n'est supprimé qu'une fois toutes les interfaces restaurées.
+- **Reprise au démarrage sur des métriques supposées** : `metrics_known` empêche toute capture
+  quand la table n'a pas pu être lue ; un failover déjà basculé ne crée plus un journal avec
+  100/10 comme valeurs d'origine. `routing_ready` et la bannière « Routage non prêt » rendent le
+  blocage visible.
+- **Écrasement des originales pendant un apply** : `apply_lock` sérialise enable, configure,
+  disable et quit ; `enabled` et la couverture du journal sont revérifiés sous le verrou, et quit
+  publie `is_failed_over=false` après restauration.
+- **Détails Expert inventés après une lecture partielle** : `details_known` et champs `Option`
+  distinguent l'inconnu de `0`/`false` ; gateway et IP sont conservés, l'UI affiche « N/A » et la
+  reprise exige les deux métriques.
+- **Sonde impossible traitée comme une panne** : `ProbeOutcome::Unmeasurable` suspend la décision,
+  remet les compteurs à zéro et affiche « Sonde non mesurable » au lieu de basculer.
+- **Passerelle primaire périmée** : `primary_gateway`, `primary_ip` et `probe_targets` sont relus
+  à chaque refresh des cartes (30 s par défaut) et mis à jour en mémoire ; un changement DHCP, VPN
+  ou DNS ne fige plus la sonde sur une ancienne passerelle.
+
+### Modifié
+
+- Commandes `configure_load_balancing` et `enable_auto_failover` : un adaptateur non-Tauri unique
+  possède préflight, verrou, journal, validation, application et publication ; les wrappers
+  `#[tauri::command]` se limitent à une expression de délégation, contrôlée par un test structurel.
+- Monitor : la liste de cartes lue pour le tick est réutilisée au lieu d'un second appel
+  PowerShell, ce qui réduit les processus lancés par intervalle.
+- Tests Rust : 154 (48 `monitor`, 34 `network`, 4 `adb`, 4 `logger`, 44 `routing`, 20 `lib`), dont
+  les parcours complets des adaptateurs, l'ordre journal/application, l'offload sur un autre
+  ThreadId et les échecs préflight/journal.
+- Frontend : ESLint 10 en mode contrôle, helpers de rendu Expert (`format.js`) couverts par quatre
+  tests Node, bannières de routage non prêt et de sonde non mesurable.
+- CI : lint JS, build Vite, `npm test` et `npm audit --omit=dev` avant les contrôles Rust ; la
+  release conserve le contrôle UAC de l'exe.
+
+### Vérifié
+
+- `npm ci`, `check:versions`, `lint:js`, `build`, `npm test` (4/4) et `npm audit --omit=dev` (0).
+- `cargo fmt --check`, `cargo clippy --all-targets --offline -- -D warnings`, 154 tests,
+  `cargo build --offline`.
+
 ## [1.3.7] — 2026-12-07
 
 Garde-fous de CI et documentation. **Aucun changement fonctionnel** : la sélection des sondes est
