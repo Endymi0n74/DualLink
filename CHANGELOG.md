@@ -27,8 +27,11 @@ routable.
 
 ### Vérifié
 
+- Run CI master `47809265511` vert : versions, fmt, clippy, 68 tests.
 - 68 tests, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `npm run build`.
 - Build release Windows et manifeste UAC (`requireAdministrator`) vérifiés localement.
+- Run release `47810371333` réussi, trois artefacts publiés (NSIS 2,25 Mio, MSI 3,35 Mio, ZIP
+  portable 2,96 Mio), release marquée *Latest*.
 
 ## [1.3.6] — 2026-12-07
 

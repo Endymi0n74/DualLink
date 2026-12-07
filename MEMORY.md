@@ -24,7 +24,7 @@
 
 ## État courant (2026-12-07)
 
-- **Version** : 1.3.7, release en préparation ; tag `v1.3.7` à créer.
+- **Version** : 1.3.7, tag annoté `v1.3.7`, release GitHub *Latest* du 2026-12-07 (run `47810371333`).
 - **17 commandes Tauri** : cartes (`list_adapters`, `enable_adapter`, `disable_adapter`,
   `configure_load_balancing`), failover (`enable_auto_failover`, `disable_auto_failover`), réglages
   (`get_settings`, `save_settings`), USB (`arm_usb_tethering`, `open_tethering_screen`, `adb_status`),
@@ -45,8 +45,8 @@
   publication reste réservé aux tags. Contrôles sur `push`/`pull_request` vers `master`.
   Node 24 ; `check:versions`, `npm ci`, `fmt`, `clippy`, 68 tests ; clippy sans avertissement.
   La release vérifie aussi le manifeste UAC de l'exe avec `mt.exe`.
-- **Vérifications au 2026-12-07** : les garde-fous locaux passent (fmt, clippy, 68 tests, versions,
-  manifeste UAC) ; aucun run GitHub réel ni lancement de l'app depuis le lot de garde-fous.
+- **Vérifications au 2026-12-07** : garde-fous locaux, CI master (`47809265511`) et release
+  (`47810371333`) verts ; manifeste UAC contrôlé. L'app n'a pas été lancée depuis ces changements.
 
 ## Structure
 
