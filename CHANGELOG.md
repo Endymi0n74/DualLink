@@ -52,6 +52,9 @@ crash.
 - `npm ci`, `check:versions`, `lint:js`, `build`, `npm test` (4/4) et `npm audit --omit=dev` (0).
 - `cargo fmt --check`, `cargo clippy --all-targets --offline -- -D warnings`, 154 tests,
   `cargo build --offline`.
+- Run CI master `47904496118` vert (2 min 08) ; run release `47904500750` vert, contrôle UAC et ZIP
+  portable inclus, trois artefacts publiés (NSIS 2,30 Mio, MSI 3,41 Mio, ZIP portable 3,02 Mio) et
+  release marquée *Latest*.
 
 ## [1.3.7] — 2026-12-07
 

@@ -24,7 +24,7 @@
 
 ## État courant (2026-12-07)
 
-- **Version** : 1.3.8, release en préparation ; tag annoté `v1.3.8` à créer.
+- **Version** : 1.3.8, tag annoté `v1.3.8`, release GitHub *Latest* du 2026-12-07 (run `47904500750`).
 - **17 commandes Tauri** : cartes (`list_adapters`, `enable_adapter`, `disable_adapter`,
   `configure_load_balancing`), failover (`enable_auto_failover`, `disable_auto_failover`), réglages
   (`get_settings`, `save_settings`), USB (`arm_usb_tethering`, `open_tethering_screen`, `adb_status`),
@@ -54,8 +54,8 @@
   (`47810371333`) verts ; manifeste UAC contrôlé. CI locale du 2026-12-07 : `check:versions`,
   `npm ci`, `lint:js`, `build`, `npm audit --omit=dev`, `fmt`, `clippy`, 154 tests verts ; YAML
   parsé. Node 24.23.0 + npm 11.21.3 portables rejoués : `npm ci`, `lint:js`, `build`,
-  `npm audit --omit=dev` (0) verts ; les runs GitHub de la v1.3.8 restent à consigner dans
-  `CHANGELOG.md` après publication.
+  `npm audit --omit=dev` (0) verts ; runs CI `47904496118` et release `47904500750` verts, trois
+  artefacts publiés.
   Après les deux passes de détails, le journal write-ahead et le rendu Expert : `fmt --check`,
   `clippy -D warnings`, 154 tests Rust, `cargo build --offline`, `lint:js`, `build`, `npm test`
   (4/4) verts ; le journal synchronise son temporaire et utilise `MoveFileExW` avec écriture
@@ -374,9 +374,6 @@ powershell -File scripts/check-uac-manifest.ps1 -Exe src-tauri/target/release/du
 - Le cycle enable/disable/quit reste réparti entre `routing.rs`, `lib.rs` et `monitor.rs`; le
   coordinateur unique (`AppliedRouting`) reste réservé au lot C.
 - Le contrôle UAC inspecte l'exe release, pas les installeurs NSIS/MSI.
-- Aucun run GitHub réel des nouveaux garde-fous au 2026-12-07 ; `pwsh` 7 et `mt.exe` du runner
-  restent à confirmer. Le job CI n'a pas tourné : Node 24.23/npm 11.21 ont été rejoués en local,
-  pas `windows-latest`.
 - `npm ci` signale 3 vulnérabilités dev (Vite 5/esbuild), hors `npm audit --omit=dev` (0).
 
 ## Conventions
