@@ -13,12 +13,7 @@
 //! partage sur le téléphone.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-
-/// Drapeau Windows: le processus enfant s'exécute sans fenêtre de console.
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
+use std::time::Duration;
 
 /// État d'un appareil dans `adb devices`: autorisé et prêt.
 pub const STATE_READY: &str = "device";
@@ -282,42 +277,20 @@ fn set_rndis(adb: &Path, serial: &str) -> Result<(), String> {
 }
 
 /// Exécute une commande adb sans fenêtre de console, avec un délai maximal.
+///
+/// Le lancement borné (kill au-delà du délai) est commun à tous les outils
+/// externes, voir `crate::proc`.
 fn exec(adb: &Path, args: &[&str]) -> Result<Output, String> {
-    let mut command = Command::new(adb);
-    command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    use crate::proc::{self, RunError};
 
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    let program = adb.to_string_lossy();
+    let timeout = Duration::from_secs(COMMAND_TIMEOUT_SECS);
 
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("adb impossible à lancer: {e}"))?;
-
-    let deadline = Instant::now() + Duration::from_secs(COMMAND_TIMEOUT_SECS);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    // Le processus est tué: on abandonne sa sortie plutôt que
-                    // d'attendre un `wait` qui ne reviendrait pas.
-                    return Err("adb: délai dépassé".to_string());
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-            Err(e) => return Err(format!("adb: {e}")),
-        }
-    }
-
-    let output = child.wait_with_output().map_err(|e| format!("adb: {e}"))?;
+    let output = proc::run_hidden(&program, args, timeout).map_err(|e| match e {
+        RunError::Spawn(err) => format!("adb impossible à lancer: {err}"),
+        RunError::Timeout => "adb: délai dépassé".to_string(),
+        RunError::Wait(err) => format!("adb: {err}"),
+    })?;
 
     Ok(Output {
         code: output.status.code().unwrap_or(-1),

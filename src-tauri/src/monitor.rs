@@ -536,11 +536,7 @@ pub fn start_monitor(
                         Ok(res) => res,
                         Err(e) => {
                             logger::log_file(&format!("Monitor ping ERROR ({target}): {e:#}"));
-                            network::ConnectivityResult {
-                                reachable: false,
-                                latency_ms: None,
-                                degraded: false,
-                            }
+                            network::ConnectivityResult::unknown()
                         }
                     };
 
@@ -585,11 +581,7 @@ pub fn start_monitor(
                         logger::log_file(&format!("ERROR monitor tick join: {e}"));
                         (
                             None,
-                            network::ConnectivityResult {
-                                reachable: false,
-                                latency_ms: None,
-                                degraded: false,
-                            },
+                            network::ConnectivityResult::unknown(),
                             None,
                             Vec::new(),
                         )

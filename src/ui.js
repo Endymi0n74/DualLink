@@ -26,6 +26,8 @@ const ADAPTER_AUTO_REFRESH_MS = 15000;
 // tick quand rien n'a changé.
 let lastFailoverSignature = '';
 const MAX_HISTORY = 10;
+// Statut renvoyé par Get-NetAdapter pour une carte active.
+const STATUS_UP = 'Up';
 const LOG_POLL_MS = 10000;
 const CANVAS_W = 500;
 const CANVAS_H = 120;
@@ -96,6 +98,14 @@ function getMonitorForAdapter(name) {
   return monitorData.adapters.find(a => a.name === name);
 }
 
+// Latence affichable d'une carte: nulle tant que la sonde n'a pas tranché.
+// Une sonde absente ou dégradée ne prouve rien, d'où le `status_known`.
+function adapterLatency(name) {
+  const mon = getMonitorForAdapter(name);
+  if (!mon || mon.status_known === false) return null;
+  return mon.latency_ms;
+}
+
 function isModeEligible(adapter) {
   const haystack = ((adapter.name || '') + ' ' + (adapter.description || '')).toLowerCase();
   return !VIRTUAL_ADAPTER_MARKERS.some(marker => haystack.includes(marker));
@@ -126,10 +136,9 @@ function adapterConnectivity(adapter) {
 
 function renderAdapterCard(adapter, index) {
   const icon = getAdapterIcon(adapter.description);
-  const mon = getMonitorForAdapter(adapter.name);
-  const isUp = adapter.status === 'Up';
+  const isUp = adapter.status === STATUS_UP;
   const conn = adapterConnectivity(adapter);
-  const latency = mon && mon.status_known !== false ? mon.latency_ms : null;
+  const latency = adapterLatency(adapter.name);
   const latencyHtml = latency != null
     ? '<span class="adapter-latency ' + latencyClass(latency) + '">🎯 ' + latency + 'ms</span>'
     : '<span class="adapter-latency" hidden></span>';
@@ -149,7 +158,7 @@ function renderAdapterCard(adapter, index) {
 }
 
 function renderStatus() {
-  const n = adapters.filter(a => a.status === 'Up').length;
+  const n = adapters.filter(a => a.status === STATUS_UP).length;
   const lat = monitorData ? monitorData.overall_latency_ms : null;
   const conn = connectivity();
   const lc = monitorData ? monitorData.last_check : 'N/A';
@@ -253,7 +262,7 @@ export function render() {
     status.innerHTML = '<div class="status-bar-left" id="status-bar-content">' + renderStatus() + '</div>';
     app.appendChild(status);
 
-    const eligible = adapters.filter(a => a.status === 'Up' && isModeEligible(a)).length;
+    const eligible = adapters.filter(a => a.status === STATUS_UP && isModeEligible(a)).length;
     const actions = document.createElement('div');
     actions.className = 'actions-bar';
     actions.innerHTML = '<button class="btn" id="btn-refresh"><span>🔄</span> Actualiser</button>'
@@ -277,11 +286,13 @@ export function render() {
 function renderDashboard() {
   const canvasId = 'latency-canvas';
   const hist = latencyHistory;
-  const validMs = hist.filter(h => h.ms != null).map(h => h.ms);
-  const current = validMs.length > 0 ? validMs[validMs.length - 1] : null;
-  const avg = validMs.length > 0 ? Math.round(validMs.reduce((a, b) => a + b, 0) / validMs.length) : null;
-  const min = validMs.length > 0 ? Math.min(...validMs) : null;
-  const max = validMs.length > 0 ? Math.max(...validMs) : null;
+  // Une seule liste de mesures valides: les statistiques partagent le compte.
+  const validMs = hist.map(h => h.ms).filter(ms => ms != null);
+  const count = validMs.length;
+  const current = count > 0 ? validMs[count - 1] : null;
+  const avg = count > 0 ? Math.round(validMs.reduce((a, b) => a + b, 0) / count) : null;
+  const min = count > 0 ? Math.min(...validMs) : null;
+  const max = count > 0 ? Math.max(...validMs) : null;
   const uptime = hist.length > 0 ? Math.round(hist.filter(h => h.ok).length / hist.length * 100) : 0;
 
   return '<div class="glass dashboard-card">'
@@ -466,7 +477,7 @@ function paintLogs(initial) {
 
   const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 8;
   const prevTop = el.scrollTop;
-  el.innerHTML = logContent.trim().split('\n').map(colorizeLogLine).join('\n');
+  el.innerHTML = colorizeLogText(logContent);
   el.scrollTop = initial || atBottom ? el.scrollHeight : prevTop;
 }
 
@@ -492,6 +503,13 @@ function clearLogAutoRefresh() {
   if (logAutoRefresh) { clearInterval(logAutoRefresh); logAutoRefresh = null; }
 }
 
+// Colore le journal complet. Le même rendu sert au premier affichage et aux
+// relectures: la vue n'est pas reconstruite pour ajouter des lignes.
+function colorizeLogText(text) {
+  if (!text) return '';
+  return text.trim().split('\n').map(colorizeLogLine).join('\n');
+}
+
 function colorizeLogLine(line) {
   const safe = escapeHtml(line);
   if (line.includes('ERROR') || line.includes('PANIC')) return '<span class="log-error">' + safe + '</span>';
@@ -510,8 +528,7 @@ function todayIso() {
 }
 
 function renderLogsView() {
-  const lines = logContent ? logContent.trim().split('\n') : [];
-  const colored = lines.map(colorizeLogLine).join('\n');
+  const colored = colorizeLogText(logContent);
   const fileOptions = logFiles.map(f => {
     const date = f.replace('.log', '');
     const sel = selectedLogDate === date ? ' selected' : '';
@@ -599,11 +616,18 @@ function renderSettingsView() {
   return container;
 }
 
-function bindFailoverDisable() {
-  const btn = document.getElementById('btn-disable-failover');
-  if (!btn) return;
+// Attache un écouteur à l'élément d'id `id`, s'il existe dans la vue courante.
+// Chaque vue ne monte que ses propres contrôles: l'absence d'un élément n'est
+// pas une erreur, c'est un contrôle que cette vue n'affiche pas.
+function on(id, handler, eventName) {
+  const el = document.getElementById(id);
+  if (!el) return null;
+  el.addEventListener(eventName || 'click', handler);
+  return el;
+}
 
-  btn.addEventListener('click', async () => {
+function bindFailoverDisable() {
+  on('btn-disable-failover', async () => {
     try {
       failoverState = await api.disableAutoFailover();
       showToast('🛡️ Auto Failover désactivé', 'info');
@@ -624,13 +648,10 @@ function bindEvents() {
     });
   });
 
-  // Nav buttons
-  const navMain = document.getElementById('nav-main');
-  if (navMain) navMain.addEventListener('click', () => { currentView = 'main'; clearLogAutoRefresh(); render(); });
-  const navSettings = document.getElementById('nav-settings');
-  if (navSettings) navSettings.addEventListener('click', () => { currentView = 'settings'; clearLogAutoRefresh(); render(); });
-  const navLogs = document.getElementById('nav-logs');
-  if (navLogs) navLogs.addEventListener('click', async () => {
+  // Navigation
+  on('nav-main', () => { currentView = 'main'; clearLogAutoRefresh(); render(); });
+  on('nav-settings', () => { currentView = 'settings'; clearLogAutoRefresh(); render(); });
+  on('nav-logs', async () => {
     currentView = 'logs';
     await loadLogFiles();
     await loadLogs();
@@ -638,13 +659,11 @@ function bindEvents() {
     render();
     paintLogs(true);
   });
-  const navExpert = document.getElementById('nav-expert');
-  if (navExpert) navExpert.addEventListener('click', async () => { currentView = 'expert'; clearLogAutoRefresh(); await loadExpertDetails(); render(); });
+  on('nav-expert', async () => { currentView = 'expert'; clearLogAutoRefresh(); await loadExpertDetails(); render(); });
 
 
   // Settings save
-  const btnSave = document.getElementById('btn-settings-save');
-  if (btnSave) btnSave.addEventListener('click', async () => {
+  on('btn-settings-save', async () => {
     const interval = parseInt(document.getElementById('setting-interval').value) || 5;
     const target = (document.getElementById('setting-target').value || '1.1.1.1').trim();
     const refresh = parseInt(document.getElementById('setting-refresh').value) || 30;
@@ -659,8 +678,7 @@ function bindEvents() {
   });
 
   // Test ADB: dit si le binaire est trouvé et si un téléphone est autorisé.
-  const btnAdbTest = document.getElementById('btn-adb-test');
-  if (btnAdbTest) btnAdbTest.addEventListener('click', async () => {
+  const btnAdbTest = on('btn-adb-test', async () => {
     const status = document.getElementById('adb-status');
     btnAdbTest.disabled = true;
     try {
@@ -683,8 +701,7 @@ function bindEvents() {
   // Point d'accès Wi-Fi du téléphone: l'écran s'ouvre, l'utilisateur bascule
   // l'interrupteur (Android refuse la commande shell sur les builds
   // grand public).
-  const btnTetherScreen = document.getElementById('btn-tether-screen');
-  if (btnTetherScreen) btnTetherScreen.addEventListener('click', async () => {
+  on('btn-tether-screen', async () => {
     try {
       showToast('📱 ' + await api.openTetheringScreen(), 'info');
     } catch (err) {
@@ -693,8 +710,7 @@ function bindEvents() {
   });
 
   // Settings defaults
-  const btnDefaults = document.getElementById('btn-settings-defaults');
-  if (btnDefaults) btnDefaults.addEventListener('click', async () => {
+  on('btn-settings-defaults', async () => {
     try {
       settingsData = await api.saveSettings(5, '1.1.1.1', 30, true, '');
       showToast('🔄 Défauts restaurés', 'info');
@@ -705,21 +721,18 @@ function bindEvents() {
   });
 
   // Log controls
-  const logDateSelect = document.getElementById('log-date-select');
-  if (logDateSelect) logDateSelect.addEventListener('change', async (e) => {
+  on('log-date-select', async (e) => {
     selectedLogDate = e.target.value;
     logLength = 0;
     await loadLogs();
     render();
     paintLogs(true);
-  });
-  const btnLogRefresh = document.getElementById('btn-log-refresh');
-  if (btnLogRefresh) btnLogRefresh.addEventListener('click', async () => {
+  }, 'change');
+  on('btn-log-refresh', async () => {
     await loadLogs(true);
     paintLogs(true);
   });
-  const btnLogAuto = document.getElementById('btn-log-auto');
-  if (btnLogAuto) btnLogAuto.addEventListener('click', () => {
+  const btnLogAuto = on('btn-log-auto', () => {
     if (logAutoRefresh) { clearLogAutoRefresh(); } else { startLogAutoRefresh(); }
     btnLogAuto.textContent = logAutoRefresh ? '⏸ Pause' : '▶ Auto';
   });
@@ -747,16 +760,14 @@ function bindEvents() {
     });
   });
 
-  const btnRefresh = document.getElementById('btn-refresh');
-  if (btnRefresh) btnRefresh.addEventListener('click', async () => {
+  on('btn-refresh', async () => {
     await refreshAdapters();
     showToast('🔄 Listes actualisées', 'info');
   });
 
   // Partage USB du téléphone: la commande ADB bascule la fonction USB en
   // `rndis`, le téléphone expose alors sa carte réseau.
-  const btnUsbTether = document.getElementById('btn-usb-tether');
-  if (btnUsbTether) btnUsbTether.addEventListener('click', async () => {
+  const btnUsbTether = on('btn-usb-tether', async () => {
     btnUsbTether.disabled = true;
     try {
       const message = await api.armUsbTethering();
@@ -769,11 +780,10 @@ function bindEvents() {
     }
   });
 
-  const btnApply = document.getElementById('btn-apply');
-  if (btnApply) btnApply.addEventListener('click', async () => {
+  on('btn-apply', async () => {
     // Les cartes Up incluent les commutateurs virtuels (Hyper-V, VMware,
     // VPN): appliquer une métrique dessus ne route aucun trafic.
-    const active = adapters.filter(a => a.status === 'Up' && isModeEligible(a));
+    const active = adapters.filter(a => a.status === STATUS_UP && isModeEligible(a));
     if (active.length < 2) {
       showToast('⚠️ Il faut au moins 2 cartes réseau physiques actives', 'error');
       return;
@@ -800,8 +810,7 @@ function bindEvents() {
   });
 
   // Expert refresh
-  const btnExpertRefresh = document.getElementById('btn-expert-refresh');
-  if (btnExpertRefresh) btnExpertRefresh.addEventListener('click', async () => {
+  on('btn-expert-refresh', async () => {
     await loadExpertDetails();
     render();
     showToast('🔄 Détails actualisés', 'info');
@@ -845,7 +854,7 @@ function renderExpertView() {
     return container;
   }
   const cards = expertDetails.map(d => {
-    const isUp = d.status === 'Up';
+    const isUp = d.status === STATUS_UP;
     const icon = getAdapterIcon(d.description);
     return '<div class="expert-adapter">'
       + '<div class="expert-adapter-header">'
@@ -903,8 +912,7 @@ function patchLiveView() {
       badge.textContent = state.label;
     }
 
-    const mon = getMonitorForAdapter(adapter.name);
-    const latency = mon && mon.status_known !== false ? mon.latency_ms : null;
+    const latency = adapterLatency(adapter.name);
     const latEl = card.querySelector('.adapter-latency');
     if (latEl) {
       latEl.hidden = latency == null;
@@ -922,10 +930,11 @@ function patchLiveView() {
     drawDashboardCanvas();
   }
 
-  if (failoverSignature() !== lastFailoverSignature) {
+  const signature = failoverSignature();
+  if (signature !== lastFailoverSignature) {
     const banner = document.getElementById('failover-banner');
     if (banner) banner.innerHTML = renderFailoverBanner();
-    lastFailoverSignature = failoverSignature();
+    lastFailoverSignature = signature;
     bindFailoverDisable();
   }
 }

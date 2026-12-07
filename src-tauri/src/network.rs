@@ -1,11 +1,6 @@
 use crate::logger;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::process::Command;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
-
 /// Timeout des tests de connectivité (argument `-w` de ping.exe).
 const PING_TIMEOUT_MS: u32 = 2000;
 
@@ -31,44 +26,17 @@ const NET_TOOL_TIMEOUT_SECS: u64 = 10;
 ///
 /// `Command::output()` attend indéfiniment: un `ping.exe` vers une interface
 /// disparue, ou `Get-NetAdapter` pendant une ré-enumération USB, bloque le
-/// monitor jusqu'à la fin des temps. Le processus est tué au-delà du délai.
+/// monitor jusqu'à la fin des temps. Le processus est tué au-delà du délai,
+/// implémenté une seule fois dans `crate::proc`.
 fn run_hidden_command(cmd: &str, args: &[&str], timeout_secs: u64) -> Result<std::process::Output> {
-    let mut command = Command::new(cmd);
-    command
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NO_WINDOW);
-    }
+    use crate::proc::{self, RunError};
 
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("Failed to execute {}", cmd))?;
+    let timeout = std::time::Duration::from_secs(timeout_secs);
 
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    // Le processus est tué: on abandonne sa sortie plutôt que
-                    // d'attendre un `wait` qui ne reviendrait pas.
-                    anyhow::bail!("{}: délai dépassé ({}s)", cmd, timeout_secs);
-                }
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            Err(e) => return Err(e).with_context(|| format!("Failed to execute {}", cmd)),
-        }
-    }
-
-    child
-        .wait_with_output()
-        .with_context(|| format!("Failed to execute {}", cmd))
+    proc::run_hidden(cmd, args, timeout).map_err(|e| match e {
+        RunError::Timeout => anyhow!("{}: délai dépassé ({}s)", cmd, timeout_secs),
+        other => anyhow!("Failed to execute {}: {}", cmd, other),
+    })
 }
 
 /// Échappe une valeur destinée à une chaîne PowerShell entre apostrophes.
@@ -113,6 +81,20 @@ pub struct ConnectivityResult {
     /// pour rester lisible par un frontend qui ignore le champ.
     #[serde(default)]
     pub degraded: bool,
+}
+
+impl ConnectivityResult {
+    /// Sonde non aboutie: rien de mesuré, rien de dégradé.
+    ///
+    /// Utilisé quand la sonde elle-même échoue (route impossible, processus
+    /// en erreur): l'appelant doit voir « injoignable », pas une mesure.
+    pub fn unknown() -> Self {
+        Self {
+            reachable: false,
+            latency_ms: None,
+            degraded: false,
+        }
+    }
 }
 
 /// Run a PowerShell command and return stdout (no window)
@@ -568,11 +550,7 @@ pub fn ping_via_interface_lenient(target: &str, route: &RouteTarget) -> Connecti
                                 "WARN probe interface {} error: {ping_err:#}",
                                 route.interface_index
                             ));
-                            ConnectivityResult {
-                                reachable: false,
-                                latency_ms: None,
-                                degraded: false,
-                            }
+                            ConnectivityResult::unknown()
                         });
                     // Le repli `ping -S` ne garantit pas l'interface de sortie:
                     // la mesure est signalée dégradée pour que l'appelant ne
@@ -585,11 +563,7 @@ pub fn ping_via_interface_lenient(target: &str, route: &RouteTarget) -> Connecti
                         "WARN probe interface {} error: {:#}",
                         route.interface_index, e
                     ));
-                    ConnectivityResult {
-                        reachable: false,
-                        latency_ms: None,
-                        degraded: false,
-                    }
+                    ConnectivityResult::unknown()
                 }
             }
         }
@@ -769,14 +743,15 @@ foreach ($a in $adapters) {
         if ($dnsArr) { $dns = ($dnsArr -join ", ") }
     } catch {}
     $dhcp = $false
-    try {
-        $dhcpVal = Get-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Dhcp
-        if ($dhcpVal -eq "Enabled") { $dhcp = $true }
-    } catch {}
     $metric = 0
     try {
-        $mVal = Get-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty InterfaceMetric
-        if ($mVal) { $metric = [int]$mVal }
+        # Une seule requête pour DHCP et métrique: deux appels identiques
+        # coûtaient une invocation WMI complète par adaptateur.
+        $ipif = Get-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($ipif) {
+            if ($ipif.Dhcp -eq "Enabled") { $dhcp = $true }
+            if ($ipif.InterfaceMetric) { $metric = [int]$ipif.InterfaceMetric }
+        }
     } catch {}
     $results += @{
         name = $a.Name

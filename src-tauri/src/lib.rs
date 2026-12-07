@@ -2,6 +2,7 @@ mod adb;
 mod logger;
 mod monitor;
 mod network;
+mod proc;
 
 use std::sync::Arc;
 use tauri::{
@@ -43,6 +44,20 @@ fn log_unit_result(cmd: &str, result: &Result<(), String>) {
     if let Err(e) = result {
         logger::log_file(&format!("CMD {cmd} ERROR: {e}"));
     }
+}
+
+/// Applique les métriques nominales: primaire=10, secondaire=100.
+///
+/// Trois chemins les rétablissent (activation, désactivation, sortie de
+/// l'app): une seule implémentation évite qu'ils divergent.
+async fn set_nominal_metrics(primary_index: u32, secondary_index: u32) -> Result<(), String> {
+    blocking(move || {
+        network::set_routing_metric(primary_index, network::METRIC_PRIMARY)
+            .map_err(|e| format!("{e:#}"))?;
+        network::set_routing_metric(secondary_index, network::METRIC_SECONDARY)
+            .map_err(|e| format!("{e:#}"))
+    })
+    .await
 }
 
 // ─── Tauri Commands ───────────────────────────────────────────────
@@ -180,13 +195,7 @@ async fn enable_auto_failover(
     // Métriques initiales: primaire=10, secondaire=100. Un échec ici est
     // remonté au frontend plutôt que d'ignoré: le failover resterait inactif
     // côté table de routage alors que l'UI afficherait « standby ».
-    blocking(move || {
-        network::set_routing_metric(primary_index, network::METRIC_PRIMARY)
-            .map_err(|e| format!("{e:#}"))?;
-        network::set_routing_metric(secondary_index, network::METRIC_SECONDARY)
-            .map_err(|e| format!("{e:#}"))
-    })
-    .await?;
+    set_nominal_metrics(primary_index, secondary_index).await?;
 
     let mut monitor = state.monitor_state.write().await;
     monitor.failover = FailoverState {
@@ -235,13 +244,7 @@ async fn disable_auto_failover(state: tauri::State<'_, AppState>) -> Result<Fail
         // erreur, le failover resterait actif et l'utilisateur ne pourrait
         // plus jamais le couper. L'échec est loggé et signalé dans
         // `last_switch`, la commande réussit pour que l'UI bascule.
-        let restore = blocking(move || {
-            network::set_routing_metric(primary_idx, network::METRIC_PRIMARY)
-                .map_err(|e| format!("{e:#}"))?;
-            network::set_routing_metric(secondary_idx, network::METRIC_SECONDARY)
-                .map_err(|e| format!("{e:#}"))
-        })
-        .await;
+        let restore = set_nominal_metrics(primary_idx, secondary_idx).await;
 
         match restore {
             Ok(()) => {
@@ -476,13 +479,7 @@ async fn restore_nominal_metrics_if_failed_over(app: &tauri::AppHandle) {
         return;
     }
 
-    let result = blocking(move || {
-        network::set_routing_metric(primary_idx, network::METRIC_PRIMARY)
-            .map_err(|e| format!("{e:#}"))?;
-        network::set_routing_metric(secondary_idx, network::METRIC_SECONDARY)
-            .map_err(|e| format!("{e:#}"))
-    })
-    .await;
+    let result = set_nominal_metrics(primary_idx, secondary_idx).await;
 
     match result {
         Ok(()) => logger::log_file("CMD quit: métriques nominales restaurées"),

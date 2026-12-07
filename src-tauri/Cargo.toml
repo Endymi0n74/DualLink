@@ -13,7 +13,9 @@ tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["full"] }
+# Seules les fonctionnalités utilisées ici: spawn_blocking (rt), RwLock
+# (sync), sleep (time). « full » compilait aussi net/fs/process pour rien.
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 anyhow = "1"
 # Horodatage local + validation des dates de fichiers de log.
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
