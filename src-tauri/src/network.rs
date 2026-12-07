@@ -1,6 +1,8 @@
 use crate::logger;
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
+
 /// Timeout des tests de connectivité (argument `-w` de ping.exe).
 const PING_TIMEOUT_MS: u32 = 2000;
 
@@ -611,6 +613,11 @@ pub fn probe_routes(target: &str, routes: &[RouteTarget]) -> Vec<(u32, Connectiv
 
 /// Port du handshake de sonde: accepté par les résolveurs publics.
 const PROBE_TCP_PORT: u16 = 443;
+
+/// Évite une ligne de WARN par cible et par tick quand la route épinglée est
+/// impossible: le journal devient illisible et masque la vraie panne.
+static WARN_ROUTE_FAILED: AtomicBool = AtomicBool::new(false);
+
 /// Délai du handshake TCP: au-delà, la cible est jugée muette. Généreux à
 /// dessein: une liaison 4G saturée dépasse 500 ms sans être en panne.
 const PROBE_TCP_TIMEOUT_MS: u64 = 800;
@@ -625,6 +632,9 @@ pub struct TargetProbe {
     pub target: String,
     pub icmp: Option<bool>,
     pub tcp: Option<bool>,
+    /// Vrai si la route a pu être épinglée: `false` signifie « aucune
+    /// mesure », pas « cible injoignable ».
+    pub measurable: bool,
 }
 
 /// Sonde chaque cible via l'interface de `route`: ICMP, puis TCP 443 si
@@ -647,6 +657,7 @@ fn probe_target_via(route: &RouteTarget, target: &str) -> TargetProbe {
         target: target.to_string(),
         icmp: None,
         tcp: None,
+        measurable: false,
     };
 
     // Une route hôte `/32` exige une adresse numérique: un nom d'hôte
@@ -673,12 +684,18 @@ fn probe_target_via(route: &RouteTarget, target: &str) -> TargetProbe {
         Ok(Some((icmp, tcp))) => {
             probe.icmp = icmp;
             probe.tcp = tcp;
+            probe.measurable = true;
+            WARN_ROUTE_FAILED.store(false, Ordering::Relaxed);
         }
         Ok(None) => {}
-        Err(e) => logger::log_file(&format!(
-            "WARN sonde '{target}': route epinglee impossible sur if {} ({e:#})",
-            route.interface_index
-        )),
+        Err(e) => {
+            if !WARN_ROUTE_FAILED.swap(true, Ordering::Relaxed) {
+                logger::log_file(&format!(
+                    "WARN sonde '{target}': route epinglee impossible sur if {} ({e:#})",
+                    route.interface_index
+                ));
+            }
+        }
     }
 
     probe
@@ -751,21 +768,7 @@ pub fn list_adapters() -> Result<Vec<NetworkAdapter>> {
     "#;
 
     let output = run_powershell(ps_script)?;
-
-    let trimmed = output.trim();
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let json_str = if trimmed.starts_with('[') {
-        trimmed.to_string()
-    } else {
-        format!("[{}]", trimmed)
-    };
-
-    let raw: Vec<serde_json::Value> =
-        serde_json::from_str(&json_str).context("Failed to parse adapter list JSON")?;
-
+    let raw = parse_json_array(&output)?;
     let adapters = raw.iter().map(parse_adapter).collect();
 
     Ok(adapters)
@@ -836,7 +839,68 @@ pub fn configure_load_balancing(primary_index: u32, secondary_index: u32) -> Res
     Ok(())
 }
 
-/// Detailed adapter info for expert mode
+/// Résultat d'une restauration d'interface.
+#[derive(Debug)]
+pub enum RestoreMetricError {
+    /// La carte n'existe plus: son entrée est abandonnée.
+    Missing,
+    /// La carte existe mais l'écriture a échoué: l'entrée est conservée.
+    Failed(String),
+}
+
+/// Restaure la métrique d'origine d'une interface.
+///
+pub fn restore_interface_metric(
+    interface_index: u32,
+    name: &str,
+    metric: Option<u32>,
+    automatic: Option<bool>,
+) -> std::result::Result<(), RestoreMetricError> {
+    if let Err(e) = ensure_elevated() {
+        return Err(RestoreMetricError::Failed(e.to_string()));
+    }
+
+    match run_powershell(&restore_script(interface_index, name, metric, automatic)) {
+        Ok(output) if output.trim() == "MISSING" => Err(RestoreMetricError::Missing),
+        Ok(output) if output.trim() == "UNKNOWN" => Err(RestoreMetricError::Failed(
+            "métrique d'origine inconnue".to_string(),
+        )),
+        Ok(_) => Ok(()),
+        Err(e) => Err(RestoreMetricError::Failed(format!("{e:#}"))),
+    }
+}
+
+/// Script de restauration, construit à part pour être testé sans réseau.
+/// L'index peut changer après un rebranchement: le nom sert de repli.
+fn restore_script(
+    interface_index: u32,
+    name: &str,
+    metric: Option<u32>,
+    automatic: Option<bool>,
+) -> String {
+    let alias = escape_ps(name);
+    let apply = match (automatic, metric) {
+        (Some(true), _) => {
+            "$if | Set-NetIPInterface -AutomaticMetric Enabled -ErrorAction Stop".to_string()
+        }
+        (Some(false), Some(metric)) => format!(
+            "$if | Set-NetIPInterface -AutomaticMetric Disabled -InterfaceMetric {metric} -ErrorAction Stop"
+        ),
+        // Ancien journal partiel: automaticité ou métrique manuelle inconnue.
+        // Ne pas deviner; l'entrée reste en échec et le journal est conservé.
+        (Some(false), None) | (None, _) => "Write-Output 'UNKNOWN'; exit 0".to_string(),
+    };
+
+    format!(
+        "$if = Get-NetIPInterface -InterfaceIndex {interface_index} -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {{ $_.InterfaceAlias -eq '{alias}' }} | Select-Object -First 1\n\
+         if (-not $if) {{ $if = Get-NetIPInterface -InterfaceAlias '{alias}' -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1 }}\n\
+         if (-not $if) {{ Write-Output 'MISSING'; exit 0 }}\n\
+         {apply}\n\
+         Write-Output 'OK'"
+    )
+}
+
+/// Detailed adapter info for expert mode.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AdapterDetails {
     pub name: String,
@@ -846,145 +910,289 @@ pub struct AdapterDetails {
     pub mac_address: String,
     pub speed: String,
     pub ip_address: String,
-    pub subnet_mask: String,
+    /// `None` quand le préfixe IPv4 n'a pas été lu: pas de `/24` inventé.
+    pub subnet_mask: Option<String>,
     pub default_gateway: String,
     pub dns_servers: String,
-    pub dhcp_enabled: bool,
+    /// `None` quand DHCP n'a pas été lu: ni vrai ni faux inventé.
+    pub dhcp_enabled: Option<bool>,
+    /// `0` est une métrique valide; `None` signifie lecture absente.
     pub routing_metric: Option<u32>,
+    /// `AutomaticMetric` d'origine. Absent d'un payload antérieur au champ.
+    #[serde(default)]
+    pub automatic_metric: Option<bool>,
+    /// Les quatre lectures de la deuxième passe ont réussi. Une valeur
+    /// `None`/`N/A` est alors une absence réelle, pas une lecture en échec.
+    #[serde(skip)]
+    pub details_known: bool,
 }
 
-/// Batch query: all adapter details in a single PowerShell call
-pub fn get_all_adapter_details() -> Result<Vec<AdapterDetails>> {
-    // One PowerShell script that returns everything at once
-    let ps_script = r#"
-$adapters = Get-NetAdapter | Select-Object Name, ifIndex, Status, MacAddress, LinkSpeed, InterfaceDescription
-$results = @()
-foreach ($a in $adapters) {
-    $idx = $a.ifIndex
-    $ip = ""
-    $prefix = 24
-    try {
-        $ipObj = Get-NetIPAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($ipObj) { $ip = $ipObj.IPAddress; $prefix = $ipObj.PrefixLength }
-    } catch {}
-    $gw = ""
-    try {
-        $gwObj = Get-NetIPConfiguration -InterfaceIndex $idx -ErrorAction SilentlyContinue
-        if ($gwObj -and $gwObj.IPv4DefaultGateway) { $gw = $gwObj.IPv4DefaultGateway.NextHop }
-    } catch {}
-    $dns = ""
-    try {
-        $dnsArr = Get-DnsClientServerAddress -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ServerAddresses
-        if ($dnsArr) { $dns = ($dnsArr -join ", ") }
-    } catch {}
-    $dhcp = $false
-    $metric = 0
-    try {
-        # Une seule requête pour DHCP et métrique: deux appels identiques
-        # coûtaient une invocation WMI complète par adaptateur.
-        $ipif = Get-NetIPInterface -InterfaceIndex $idx -AddressFamily IPv4 -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($ipif) {
-            if ($ipif.Dhcp -eq "Enabled") { $dhcp = $true }
-            if ($ipif.InterfaceMetric) { $metric = [int]$ipif.InterfaceMetric }
+/// Deuxième passe: quatre lectures globales, fusionnées par ifIndex côté Rust.
+/// Aucune cmdlet n'est appelée par carte et aucun défaut n'est inventé.
+const DETAILS_SCRIPT: &str = r#"
+$sources = @{ ips = $true; interfaces = $true; gateways = $true; dns = $true }
+try {
+    $ips = @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction Stop | ForEach-Object {
+        $prefix = $null
+        if ($null -ne $_.PrefixLength) { $prefix = [int]$_.PrefixLength }
+        [pscustomobject]@{
+            interface_index = [int]$_.InterfaceIndex
+            ip_address = $_.IPAddress
+            prefix = $prefix
         }
-    } catch {}
-    $results += @{
-        name = $a.Name
-        interface_index = $idx
-        status = $a.Status
-        description = $a.InterfaceDescription
-        mac_address = $a.MacAddress
-        speed = $a.LinkSpeed
-        ip_address = $ip
-        prefix = $prefix
-        default_gateway = $gw
-        dns_servers = $dns
-        dhcp_enabled = $dhcp
-        routing_metric = $metric
-    }
+    })
+} catch {
+    $ips = @()
+    $sources['ips'] = $false
 }
-$results | ConvertTo-Json -Compress
+try {
+    $interfaces = @(Get-NetIPInterface -AddressFamily IPv4 -ErrorAction Stop | ForEach-Object {
+        $dhcp = $null
+        if ($_.Dhcp -eq "Enabled") { $dhcp = $true }
+        elseif ($_.Dhcp -eq "Disabled") { $dhcp = $false }
+        $metric = $null
+        if ($null -ne $_.InterfaceMetric) { $metric = [int]$_.InterfaceMetric }
+        $automatic = $null
+        if ($_.AutomaticMetric -eq "Enabled") { $automatic = $true }
+        elseif ($_.AutomaticMetric -eq "Disabled") { $automatic = $false }
+        [pscustomobject]@{
+            interface_index = [int]$_.InterfaceIndex
+            dhcp_enabled = $dhcp
+            routing_metric = $metric
+            automatic_metric = $automatic
+        }
+    })
+} catch {
+    $interfaces = @()
+    $sources['interfaces'] = $false
+}
+try {
+    $gateways = @(Get-NetIPConfiguration -ErrorAction Stop | Where-Object { $_.IPv4DefaultGateway } | ForEach-Object {
+        [pscustomobject]@{
+            interface_index = [int]$_.InterfaceIndex
+            default_gateway = ($_.IPv4DefaultGateway.NextHop | Select-Object -First 1)
+        }
+    })
+} catch {
+    $gateways = @()
+    $sources['gateways'] = $false
+}
+try {
+    $dns = @(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction Stop | Where-Object { $_.ServerAddresses } | ForEach-Object {
+        [pscustomobject]@{
+            interface_index = [int]$_.InterfaceIndex
+            dns_servers = ($_.ServerAddresses -join ", ")
+        }
+    })
+} catch {
+    $dns = @()
+    $sources['dns'] = $false
+}
+[pscustomobject]@{
+    sources = $sources
+    ips = $ips
+    interfaces = $interfaces
+    gateways = $gateways
+    dns = $dns
+} | ConvertTo-Json -Compress -Depth 4
 "#;
-    let output = run_powershell(ps_script).context("Failed to query adapter details")?;
 
+#[derive(Debug, Default, Deserialize)]
+struct RawDetails {
+    #[serde(default)]
+    sources: RawSources,
+    #[serde(default)]
+    ips: Vec<RawIp>,
+    #[serde(default)]
+    interfaces: Vec<RawInterface>,
+    #[serde(default)]
+    gateways: Vec<RawGateway>,
+    #[serde(default)]
+    dns: Vec<RawDns>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawSources {
+    #[serde(default)]
+    ips: bool,
+    #[serde(default)]
+    interfaces: bool,
+    #[serde(default)]
+    gateways: bool,
+    #[serde(default)]
+    dns: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawIp {
+    interface_index: u32,
+    #[serde(default)]
+    ip_address: Option<String>,
+    #[serde(default)]
+    prefix: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawInterface {
+    interface_index: u32,
+    #[serde(default)]
+    dhcp_enabled: Option<bool>,
+    #[serde(default)]
+    routing_metric: Option<u32>,
+    #[serde(default)]
+    automatic_metric: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawGateway {
+    interface_index: u32,
+    #[serde(default)]
+    default_gateway: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawDns {
+    interface_index: u32,
+    #[serde(default)]
+    dns_servers: Option<String>,
+}
+
+/// Deux passes: la liste des cartes, puis les détails réseau globaux.
+///
+/// L'ancienne version appelait quatre cmdlets par carte (1 + 4N requêtes).
+/// Si la seconde passe échoue, les cartes restent listées avec des valeurs
+/// inconnues; aucun `0`, `false` ou `/24` n'est fabriqué.
+pub fn get_all_adapter_details() -> Result<Vec<AdapterDetails>> {
+    let adapters = list_adapters()?;
+    all_adapter_details(&adapters, run_powershell, logger::log_file)
+}
+
+/// Variante pour le monitor, qui vient déjà de lire les cartes.
+pub fn get_all_adapter_details_from(adapters: &[NetworkAdapter]) -> Result<Vec<AdapterDetails>> {
+    all_adapter_details(adapters, run_powershell, logger::log_file)
+}
+
+/// Orchestration de la seconde passe, lanceur et journal injectables.
+fn all_adapter_details<F, L>(
+    adapters: &[NetworkAdapter],
+    run: F,
+    log: L,
+) -> Result<Vec<AdapterDetails>>
+where
+    F: Fn(&str) -> Result<String>,
+    L: Fn(&str),
+{
+    if adapters.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let details = match run(DETAILS_SCRIPT).and_then(|output| parse_details(&output)) {
+        Ok(details) => details,
+        Err(e) => {
+            log(&format!(
+                "WARN get_all_adapter_details: détails réseau indisponibles: {e:#}"
+            ));
+            RawDetails::default()
+        }
+    };
+
+    Ok(parse_adapter_details(adapters, &details))
+}
+
+/// Une carte seule produit un objet JSON, pas un tableau: l'envelopper.
+fn parse_json_array(output: &str) -> Result<Vec<serde_json::Value>> {
     let trimmed = output.trim();
     if trimmed.is_empty() || trimmed == "null" {
         return Ok(Vec::new());
     }
-
-    let json_str = if trimmed.starts_with('[') {
+    let json = if trimmed.starts_with('[') {
         trimmed.to_string()
     } else {
-        format!("[{}]", trimmed)
+        format!("[{trimmed}]")
     };
+    serde_json::from_str(&json).context("Failed to parse adapter list JSON")
+}
 
-    let raw: Vec<serde_json::Value> =
-        serde_json::from_str(&json_str).context("Failed to parse adapter details JSON")?;
+fn parse_details(output: &str) -> Result<RawDetails> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() || trimmed == "null" {
+        return Ok(RawDetails::default());
+    }
+    serde_json::from_str(trimmed).context("Failed to parse adapter details JSON")
+}
 
-    let details = raw
-        .into_iter()
-        .map(|v| {
-            let name = v["name"].as_str().unwrap_or("Unknown").to_string();
-            let interface_index = v["interface_index"].as_u64().unwrap_or(0) as u32;
-            let status = v["status"].as_str().unwrap_or("Unknown").to_string();
-            let description = v["description"].as_str().unwrap_or("Unknown").to_string();
-            let mac_address = v["mac_address"].as_str().unwrap_or("N/A").to_string();
-            let speed = v["speed"].as_str().unwrap_or("N/A").to_string();
-            let ip_address = v["ip_address"].as_str().unwrap_or("N/A").to_string();
-            let prefix = v["prefix"].as_u64().unwrap_or(24) as u32;
-            let subnet_mask = prefix_to_mask(prefix);
-            let default_gateway = v["default_gateway"].as_str().unwrap_or("N/A").to_string();
-            let dns_servers = v["dns_servers"].as_str().unwrap_or("N/A").to_string();
-            let dhcp_enabled = v["dhcp_enabled"].as_bool().unwrap_or(false);
-            let routing_metric = v["routing_metric"].as_u64().map(|m| m as u32);
+/// Fusionne les deux passes par ifIndex. Une ligne absente reste inconnue.
+fn parse_adapter_details(adapters: &[NetworkAdapter], details: &RawDetails) -> Vec<AdapterDetails> {
+    let details_known = details.sources.ips
+        && details.sources.interfaces
+        && details.sources.gateways
+        && details.sources.dns;
+
+    adapters
+        .iter()
+        .map(|adapter| {
+            let interface_index = adapter.interface_index;
+            let ip = details
+                .ips
+                .iter()
+                .find(|r| r.interface_index == interface_index);
+            let interface = details
+                .interfaces
+                .iter()
+                .find(|r| r.interface_index == interface_index);
+            let gateway = details
+                .gateways
+                .iter()
+                .find(|r| r.interface_index == interface_index);
+            let dns = details
+                .dns
+                .iter()
+                .find(|r| r.interface_index == interface_index);
 
             AdapterDetails {
-                name,
+                name: adapter.name.clone(),
                 interface_index,
-                status,
-                description,
-                mac_address,
-                speed,
-                ip_address,
-                subnet_mask,
-                default_gateway,
-                dns_servers,
-                dhcp_enabled,
-                routing_metric,
+                status: adapter.status.clone(),
+                description: adapter.description.clone(),
+                mac_address: adapter.mac_address.clone(),
+                speed: adapter.speed.clone(),
+                ip_address: text_or_na(ip.and_then(|r| r.ip_address.clone())),
+                subnet_mask: ip.and_then(|r| r.prefix).and_then(prefix_to_mask),
+                default_gateway: text_or_na(gateway.and_then(|r| r.default_gateway.clone())),
+                dns_servers: text_or_na(dns.and_then(|r| r.dns_servers.clone())),
+                dhcp_enabled: interface.and_then(|r| r.dhcp_enabled),
+                routing_metric: interface.and_then(|r| r.routing_metric),
+                automatic_metric: interface.and_then(|r| r.automatic_metric),
+                details_known,
             }
         })
-        .collect();
-
-    Ok(details)
+        .collect()
 }
 
-/// Get detailed info for a single adapter (uses batch query internally)
-pub fn get_adapter_details(name: &str) -> Result<AdapterDetails> {
-    let all = get_all_adapter_details()?;
-    all.into_iter()
-        .find(|a| a.name == name)
-        .with_context(|| format!("Adapter {name} not found"))
+fn text_or_na(value: Option<String>) -> String {
+    value
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or_else(|| "N/A".to_string())
 }
 
-/// Convertit un préfixe CIDR en masque de sous-réseau pointé.
-/// Le champ exposé au frontend est `subnet_mask`: on renvoie donc
-/// `255.255.255.0` pour un préfixe 24, et non `255.255.255.0/24`.
-fn prefix_to_mask(prefix: u32) -> String {
+/// Convertit un préfixe CIDR en masque pointé, ou `None` si le préfixe est
+/// invalide. Un préfixe 0 reste valide (`0.0.0.0`).
+fn prefix_to_mask(prefix: u32) -> Option<String> {
     if prefix > 32 {
-        return "N/A".to_string();
+        return None;
     }
     let mask = if prefix == 0 {
         0u32
     } else {
         u32::MAX << (32 - prefix)
     };
-    format!(
+    Some(format!(
         "{}.{}.{}.{}",
         (mask >> 24) & 0xFF,
         (mask >> 16) & 0xFF,
         (mask >> 8) & 0xFF,
         mask & 0xFF
-    )
+    ))
 }
 
 #[cfg(test)]
@@ -1100,6 +1308,46 @@ mod tests {
     }
 
     #[test]
+    fn restauration_automatique_reactive_la_metrique_auto() {
+        let script = restore_script(7, "Wi-Fi", Some(25), Some(true));
+
+        assert!(script.contains("-InterfaceIndex 7"));
+        assert!(script.contains("-AutomaticMetric Enabled"));
+        assert!(!script.contains("-InterfaceMetric 25"));
+    }
+
+    #[test]
+    fn restauration_manuelle_repose_la_metrique() {
+        let script = restore_script(12, "Ethernet", Some(35), Some(false));
+
+        assert!(script.contains("-AutomaticMetric Disabled"));
+        assert!(script.contains("-InterfaceMetric 35"));
+    }
+
+    #[test]
+    fn restauration_repli_sur_le_nom_et_echappe_les_apostrophes() {
+        let script = restore_script(7, "Stéphane's Wi-Fi", Some(25), Some(false));
+
+        assert!(script.contains("-InterfaceAlias 'Stéphane''s Wi-Fi'"));
+        assert!(script.contains("Where-Object { $_.InterfaceAlias -eq 'Stéphane''s Wi-Fi' }"));
+    }
+
+    #[test]
+    fn restauration_repose_une_metrique_zero() {
+        let script = restore_script(7, "Wi-Fi", Some(0), Some(false));
+
+        assert!(script.contains("-InterfaceMetric 0"));
+    }
+
+    #[test]
+    fn restauration_sans_donnees_ne_devine_pas() {
+        let script = restore_script(7, "Wi-Fi", None, None);
+
+        assert!(script.contains("Write-Output 'UNKNOWN'"), "{script}");
+        assert!(!script.contains("Set-NetIPInterface"), "{script}");
+    }
+
+    #[test]
     fn validate_gateway_adresse_ipv4_stricte() {
         assert!(validate_gateway("192.168.1.1"));
         assert!(validate_gateway("0.0.0.0"));
@@ -1153,16 +1401,56 @@ mod tests {
         );
     }
 
+    fn adapters() -> Vec<NetworkAdapter> {
+        vec![NetworkAdapter {
+            name: "Ethernet".to_string(),
+            interface_index: 7,
+            status: "Up".to_string(),
+            mac_address: "AA".to_string(),
+            speed: "1 Gbps".to_string(),
+            description: "Intel".to_string(),
+            is_connected: true,
+            is_virtual: false,
+        }]
+    }
+
     #[test]
     fn prefix_vers_masque() {
-        assert_eq!(prefix_to_mask(24), "255.255.255.0");
-        assert_eq!(prefix_to_mask(25), "255.255.255.128");
-        assert_eq!(prefix_to_mask(16), "255.255.0.0");
-        assert_eq!(prefix_to_mask(8), "255.0.0.0");
-        assert_eq!(prefix_to_mask(30), "255.255.255.252");
-        assert_eq!(prefix_to_mask(32), "255.255.255.255");
-        assert_eq!(prefix_to_mask(0), "0.0.0.0");
-        assert_eq!(prefix_to_mask(33), "N/A");
+        assert_eq!(prefix_to_mask(24).as_deref(), Some("255.255.255.0"));
+        assert_eq!(prefix_to_mask(25).as_deref(), Some("255.255.255.128"));
+        assert_eq!(prefix_to_mask(16).as_deref(), Some("255.255.0.0"));
+        assert_eq!(prefix_to_mask(8).as_deref(), Some("255.0.0.0"));
+        assert_eq!(prefix_to_mask(30).as_deref(), Some("255.255.255.252"));
+        assert_eq!(prefix_to_mask(32).as_deref(), Some("255.255.255.255"));
+        assert_eq!(prefix_to_mask(0).as_deref(), Some("0.0.0.0"));
+        assert!(prefix_to_mask(33).is_none());
+    }
+
+    #[test]
+    fn une_carte_seule_est_lue_comme_un_tableau() {
+        let cards = parse_json_array(r#"{"name":"Ethernet","interface_index":7}"#).unwrap();
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["interface_index"].as_u64(), Some(7));
+        assert!(parse_json_array("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn details_script_ne_devine_aucune_valeur() {
+        assert!(DETAILS_SCRIPT.contains("Get-NetIPAddress"));
+        assert!(DETAILS_SCRIPT.contains("Get-NetIPInterface"));
+        assert!(DETAILS_SCRIPT.contains("Get-NetIPConfiguration"));
+        assert!(DETAILS_SCRIPT.contains("Get-DnsClientServerAddress"));
+        assert!(!DETAILS_SCRIPT.contains("$prefix = 24"));
+        assert!(DETAILS_SCRIPT.contains("$prefix = $null"));
+        assert!(DETAILS_SCRIPT.contains("$dhcp = $null"));
+        assert!(DETAILS_SCRIPT.contains("$metric = $null"));
+        assert!(!DETAILS_SCRIPT.contains("Get-NetIPAddress -InterfaceIndex"));
+        assert!(!DETAILS_SCRIPT.contains("Get-NetIPInterface -InterfaceIndex"));
+        assert!(DETAILS_SCRIPT.contains("$sources['ips'] = $false"));
+        assert!(DETAILS_SCRIPT.contains("sources = $sources"));
+        assert!(DETAILS_SCRIPT.contains("$automatic = $null"));
+        assert!(!DETAILS_SCRIPT.contains("-ErrorAction SilentlyContinue"));
+        assert!(!DETAILS_SCRIPT.contains("-InterfaceIndex"));
     }
 
     #[test]
@@ -1295,6 +1583,131 @@ mod tests {
         let adapter = parse_adapter(&card);
 
         assert!(!adapter.is_virtual);
+    }
+
+    #[test]
+    fn restauration_inconnue_ne_devine_pas() {
+        let partiel = restore_script(7, "Ethernet", None, Some(false));
+        assert!(partiel.contains("UNKNOWN"), "{partiel}");
+        assert!(!partiel.contains("Set-NetIPInterface"), "{partiel}");
+
+        let sans_automatique = restore_script(7, "Ethernet", Some(25), None);
+        assert!(sans_automatique.contains("UNKNOWN"), "{sans_automatique}");
+        assert!(
+            !sans_automatique.contains("Set-NetIPInterface"),
+            "{sans_automatique}"
+        );
+    }
+
+    #[test]
+    fn details_lit_une_metrique_zero_et_automatique_desactive() {
+        let raw_details = parse_details(
+            r#"{"sources":{"ips":true,"interfaces":true,"gateways":true,"dns":true},"ips":[{"interface_index":7,"ip_address":"192.168.1.2","prefix":24}],"interfaces":[{"interface_index":7,"dhcp_enabled":true,"routing_metric":0,"automatic_metric":false}],"gateways":[{"interface_index":7,"default_gateway":"192.168.1.1"}],"dns":[{"interface_index":7,"dns_servers":"1.1.1.1"}]}"#,
+        )
+        .unwrap();
+
+        let details = parse_adapter_details(&adapters(), &raw_details);
+
+        assert!(details[0].details_known);
+        assert_eq!(details[0].routing_metric, Some(0));
+        assert_eq!(details[0].automatic_metric, Some(false));
+        assert_eq!(details[0].subnet_mask.as_deref(), Some("255.255.255.0"));
+        assert_eq!(details[0].dhcp_enabled, Some(true));
+        assert_eq!(details[0].ip_address, "192.168.1.2");
+        assert_eq!(details[0].default_gateway, "192.168.1.1");
+        assert_eq!(details[0].dns_servers, "1.1.1.1");
+    }
+
+    #[test]
+    fn details_absents_ne_deviennent_pas_zero_false_ou_24() {
+        let details = parse_adapter_details(&adapters(), &RawDetails::default());
+
+        assert_eq!(details[0].routing_metric, None);
+        assert_eq!(details[0].automatic_metric, None);
+        assert_eq!(details[0].subnet_mask, None);
+        assert_eq!(details[0].dhcp_enabled, None);
+        assert_eq!(details[0].ip_address, "N/A");
+        assert_eq!(details[0].default_gateway, "N/A");
+        assert_eq!(details[0].dns_servers, "N/A");
+        assert!(!details[0].details_known);
+
+        // Une ligne IP existe mais le préfixe manque: pas de /24 inventé.
+        let raw_details = parse_details(
+            r#"{"ips":[{"interface_index":7,"ip_address":"192.168.1.2"}],"interfaces":[{"interface_index":7}]}"#,
+        )
+        .unwrap();
+        let details = parse_adapter_details(&adapters(), &raw_details);
+
+        assert_eq!(details[0].ip_address, "192.168.1.2");
+        assert_eq!(details[0].subnet_mask, None);
+        assert_eq!(details[0].dhcp_enabled, None);
+        assert_eq!(details[0].routing_metric, None);
+        assert!(!details[0].details_known);
+    }
+
+    #[test]
+    fn details_garde_un_dhcp_false_explicite() {
+        let raw_details = parse_details(
+            r#"{"interfaces":[{"interface_index":7,"dhcp_enabled":false,"routing_metric":100,"automatic_metric":true}]}"#,
+        )
+        .unwrap();
+
+        let details = parse_adapter_details(&adapters(), &raw_details);
+
+        assert_eq!(details[0].dhcp_enabled, Some(false));
+        assert_eq!(details[0].routing_metric, Some(100));
+        assert_eq!(details[0].subnet_mask, None);
+    }
+
+    #[test]
+    fn seconde_passe_en_echec_laisse_les_details_inconnus() {
+        let cards = all_adapter_details(
+            &adapters(),
+            |_| Err(anyhow::anyhow!("détails indisponibles")),
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].subnet_mask, None);
+        assert_eq!(cards[0].dhcp_enabled, None);
+        assert_eq!(cards[0].routing_metric, None);
+        assert!(!cards[0].details_known);
+    }
+
+    #[test]
+    fn seconde_passe_partielle_laisse_le_reste_inconnu() {
+        let cards = all_adapter_details(
+            &adapters(),
+            |_| {
+                Ok(r#"{"sources":{"ips":true,"interfaces":false,"gateways":true,"dns":true},"ips":[{"interface_index":7,"ip_address":"192.168.1.2","prefix":25}],"interfaces":[],"gateways":[],"dns":[]}"#.to_string())
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(cards[0].ip_address, "192.168.1.2");
+        assert_eq!(cards[0].subnet_mask.as_deref(), Some("255.255.255.128"));
+        assert_eq!(cards[0].dhcp_enabled, None);
+        assert_eq!(cards[0].routing_metric, None);
+        assert!(!cards[0].details_known);
+    }
+
+    #[test]
+    fn details_partiels_gardent_ce_qui_est_lu() {
+        let raw_details = parse_details(
+            r#"{"ips":[{"interface_index":7,"ip_address":"192.168.1.2","prefix":25}],"interfaces":[],"gateways":[],"dns":[]}"#,
+        )
+        .unwrap();
+
+        let details = parse_adapter_details(&adapters(), &raw_details);
+
+        assert_eq!(details[0].ip_address, "192.168.1.2");
+        assert_eq!(details[0].subnet_mask.as_deref(), Some("255.255.255.128"));
+        assert_eq!(details[0].dhcp_enabled, None);
+        assert_eq!(details[0].routing_metric, None);
+        assert_eq!(details[0].automatic_metric, None);
+        assert!(!details[0].details_known);
     }
 
     #[test]

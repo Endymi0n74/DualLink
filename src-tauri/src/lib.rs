@@ -3,7 +3,9 @@ mod logger;
 mod monitor;
 mod network;
 mod proc;
+mod routing;
 
+use std::future::Future;
 use std::sync::Arc;
 use tauri::{
     image::Image,
@@ -11,7 +13,7 @@ use tauri::{
     tray::TrayIconBuilder,
     Emitter, Manager,
 };
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use monitor::{FailoverConfig, FailoverState, MonitorState, Settings};
 use network::{AdapterDetails, NetworkAdapter};
@@ -19,6 +21,10 @@ use network::{AdapterDetails, NetworkAdapter};
 struct AppState {
     monitor_state: Arc<RwLock<MonitorState>>,
     settings: Arc<RwLock<Settings>>,
+    /// Sérialise les écritures de métriques du monitor et les restaurations
+    /// de disable/quit: sans lui, une bascule en cours écrasait les originales
+    /// que la restauration venait de reposer.
+    apply_lock: Arc<Mutex<()>>,
 }
 
 /// Exécute un appel bloquant (PowerShell, ping.exe) hors du runtime async.
@@ -36,6 +42,59 @@ where
     match tauri::async_runtime::spawn_blocking(f).await {
         Ok(result) => result,
         Err(join_err) => Err(format!("Blocking task failed: {join_err}")),
+    }
+}
+
+/// Résultat de l'orchestration prepare → publish → restore/nominal.
+enum RestoreOutcome {
+    Report(routing::RestoreReport),
+    /// Le repli nominal a été tenté; son erreur reste non fatale à disable.
+    Nominal(Result<(), String>),
+    Nothing,
+}
+
+/// Étape en échec, pour conserver les messages de log de disable/quit.
+#[derive(Debug)]
+enum RestoreFailure {
+    Prepare(String),
+    Restore(String),
+}
+
+impl From<RestoreFailure> for String {
+    fn from(failure: RestoreFailure) -> Self {
+        match failure {
+            RestoreFailure::Prepare(e) | RestoreFailure::Restore(e) => e,
+        }
+    }
+}
+
+/// Possède l'ordre commun disable/quit: lecture stricte, publication de
+/// l'état, restauration, puis repli nominal seulement si aucun journal
+/// n'existe. Une erreur de lecture sort avant `publish`.
+async fn restore_after_prepare<P, PF, Pending, S, SF, R, RF, N, NF>(
+    prepare: P,
+    publish: S,
+    restore: R,
+    nominal: N,
+) -> Result<RestoreOutcome, RestoreFailure>
+where
+    P: FnOnce() -> PF,
+    PF: Future<Output = Result<Option<Pending>, String>>,
+    S: FnOnce() -> SF,
+    SF: Future<Output = (u32, u32, bool)>,
+    R: FnOnce(Pending) -> RF,
+    RF: Future<Output = Result<routing::RestoreReport, String>>,
+    N: FnOnce(u32, u32) -> NF,
+    NF: Future<Output = Result<(), String>>,
+{
+    let pending = prepare().await.map_err(RestoreFailure::Prepare)?;
+    let (primary, secondary, failed_over) = publish().await;
+    match pending {
+        Some(pending) => Ok(RestoreOutcome::Report(
+            restore(pending).await.map_err(RestoreFailure::Restore)?,
+        )),
+        None if failed_over => Ok(RestoreOutcome::Nominal(nominal(primary, secondary).await)),
+        None => Ok(RestoreOutcome::Nothing),
     }
 }
 
@@ -58,6 +117,345 @@ async fn set_nominal_metrics(primary_index: u32, secondary_index: u32) -> Result
             .map_err(|e| format!("{e:#}"))
     })
     .await
+}
+
+#[cfg(test)]
+thread_local! {
+    static CORE_CALLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marque l'appel au cœur. En production c'est un no-op; en test il permet
+/// de prouver qu'un adaptateur ne recopie pas la séquence à sa place.
+pub(crate) fn mark_core_call() {
+    #[cfg(test)]
+    CORE_CALLED.with(|called| called.set(true));
+}
+
+#[cfg(test)]
+fn take_core_called() -> bool {
+    CORE_CALLED.with(|called| called.replace(false))
+}
+
+type JournalFn = Box<dyn for<'a> FnOnce(&'a [AdapterDetails]) -> Result<(), String> + Send>;
+
+/// Préflight d'activation: élévation puis résolution IPv4 de la cible, avec
+/// le formatage et le log de l'erreur déplacés hors du wrapper Tauri.
+struct EnablePreflight<E, R, O> {
+    target: String,
+    elevate: E,
+    resolve: R,
+    offload: O,
+}
+
+impl<E, R, O, OF> EnablePreflight<E, R, O>
+where
+    E: FnOnce() -> Result<(), String> + Send + 'static,
+    R: FnOnce(&str) -> Result<String, String> + Send + 'static,
+    O: FnOnce(Box<dyn FnOnce() -> Result<String, String> + Send>) -> OF,
+    OF: Future<Output = Result<String, String>>,
+{
+    async fn run(self) -> Result<String, String> {
+        let target = self.target;
+        let task: Box<dyn FnOnce() -> Result<String, String> + Send> = Box::new(move || {
+            (self.elevate)()?;
+            (self.resolve)(&target).map_err(|e| {
+                let msg = format!(
+                    "Cible de test '{target}' introuvable en IPv4: \
+                     le failover automatique ne peut pas être activé ({e})"
+                );
+                logger::log_file(&format!("ERROR enable_auto_failover: {msg}"));
+                msg
+            })
+        });
+        (self.offload)(task).await
+    }
+}
+
+/// Valide la carte primaire et expose les identifiants nécessaires à la route
+/// hôte de test. La closure d'activation appelle ce point unique, testable
+/// sans Tauri, sans table de routage ni élévation.
+fn enable_details_for(
+    details: &[AdapterDetails],
+    primary_index: u32,
+    primary_name: &str,
+) -> Result<routing::EnableDetails, String> {
+    let primary = details
+        .iter()
+        .find(|d| d.interface_index == primary_index)
+        .cloned()
+        .ok_or_else(|| format!("Carte primaire introuvable (if {primary_index})"))?;
+
+    if primary.default_gateway.trim().is_empty() || primary.default_gateway == "N/A" {
+        return Err(format!(
+            "Passerelle introuvable sur '{primary_name}' (if {primary_index}): \
+             le failover automatique ne peut pas être activé"
+        ));
+    }
+
+    if primary.ip_address.trim().is_empty() || primary.ip_address == "N/A" {
+        return Err(format!(
+            "Adresse IP introuvable sur '{primary_name}' (if {primary_index}): \
+             le failover automatique ne peut pas être activé"
+        ));
+    }
+
+    Ok(routing::EnableDetails {
+        probe_target: String::new(),
+        primary_gateway: primary.default_gateway,
+        primary_ip: primary.ip_address,
+    })
+}
+
+type BoxFuture<T> = std::pin::Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// Primitive d'offload du préflight, injectable sans perdre le type concret
+/// de la tâche bloquante.
+type PreflightOffload =
+    fn(Box<dyn FnOnce() -> Result<String, String> + Send>) -> BoxFuture<Result<String, String>>;
+type ResolveFn = Box<dyn FnOnce(&str) -> Result<String, String> + Send>;
+type ApplyFn = Box<dyn FnOnce(u32, u32) -> BoxFuture<Result<(), String>> + Send>;
+type PersistFn = Box<dyn FnOnce(Arc<RwLock<Settings>>, FailoverConfig) -> BoxFuture<()> + Send>;
+
+/// Ports de production de configure. Le wrapper ne fournit que l'état et ce
+/// bundle; les closures réseau et le journal restent dans la couche adaptateur.
+struct ConfigurePorts {
+    preflight: Box<dyn FnOnce() -> Result<(), String> + Send>,
+    details: Box<dyn FnOnce() -> Result<Vec<AdapterDetails>, String> + Send>,
+    apply: Box<dyn FnOnce(u32, u32) -> Result<(), String> + Send>,
+    journal: Option<JournalFn>,
+}
+
+impl ConfigurePorts {
+    fn production() -> Self {
+        Self {
+            preflight: Box::new(|| network::ensure_elevated().map_err(|e| e.to_string())),
+            details: Box::new(|| network::get_all_adapter_details().map_err(|e| format!("{e:#}"))),
+            apply: Box::new(|primary_index, secondary_index| {
+                network::configure_load_balancing(primary_index, secondary_index)
+                    .map_err(|e| format!("{e:#}"))
+            }),
+            journal: None,
+        }
+    }
+}
+
+/// Adaptateur non-Tauri de configure utilisé par la commande. Il possède le
+/// verrou, les logs, le journal par défaut, la validation et la construction
+/// de l'application. `None` sélectionne les ports de production; les tests
+/// injectent `Some` pour observer chaque primitive sans réseau réel.
+async fn configure_load_balancing_adapter<O, OF>(
+    state: &AppState,
+    primary_index: u32,
+    secondary_index: u32,
+    ports: Option<ConfigurePorts>,
+    offload: O,
+) -> Result<(), String>
+where
+    O: FnOnce(Box<dyn FnOnce() -> Result<(), String> + Send>) -> OF,
+    OF: Future<Output = Result<(), String>>,
+{
+    logger::log_file(&format!(
+        "CMD configure_load_balancing: {primary_index} / {secondary_index}"
+    ));
+
+    let ConfigurePorts {
+        preflight,
+        details,
+        apply,
+        journal,
+    } = ports.unwrap_or_else(ConfigurePorts::production);
+    let _guard = state.apply_lock.lock().await;
+    let write: JournalFn = journal.unwrap_or_else(|| {
+        Box::new(move |details| {
+            routing::ensure_snapshot_from(details, [primary_index, secondary_index]).map(|_| ())
+        })
+    });
+    let result = routing::configure_load_balancing_core(
+        preflight,
+        details,
+        move |_| routing::validate_pair_for_command([primary_index, secondary_index]),
+        write,
+        move || apply(primary_index, secondary_index),
+        offload,
+    )
+    .await;
+
+    log_unit_result(
+        &format!("configure_load_balancing({primary_index}, {secondary_index})"),
+        &result,
+    );
+    result
+}
+
+/// Ports de production de l'activation. Le préflight garde l'élévation, la
+/// résolution et le message DNS; l'application et la persistance sont aussi
+/// des primitives remplaçables en test.
+struct EnablePorts {
+    elevate: Box<dyn FnOnce() -> Result<(), String> + Send>,
+    resolve: ResolveFn,
+    preflight_offload: PreflightOffload,
+    details: Box<dyn FnOnce() -> Result<Vec<AdapterDetails>, String> + Send>,
+    apply: ApplyFn,
+    persist: PersistFn,
+    journal: Option<JournalFn>,
+}
+
+fn production_preflight_offload(
+    task: Box<dyn FnOnce() -> Result<String, String> + Send>,
+) -> BoxFuture<Result<String, String>> {
+    Box::pin(blocking(task))
+}
+
+fn production_persist_failover(
+    settings: Arc<RwLock<Settings>>,
+    config: FailoverConfig,
+) -> BoxFuture<()> {
+    Box::pin(async move {
+        let mut settings = settings.write().await;
+        store_failover(&mut settings, config, |s| s.save());
+    })
+}
+
+/// Applique la configuration puis sauvegarde. Isolé pour tester l'ordre
+/// écriture→sauvegarde sans toucher au vrai settings.json.
+fn store_failover<F>(settings: &mut Settings, config: FailoverConfig, save: F)
+where
+    F: FnOnce(&Settings) -> Result<(), String>,
+{
+    settings.failover = config;
+    match save(settings) {
+        Ok(()) => logger::log_file("Failover enregistre dans settings.json"),
+        Err(e) => logger::log_file(&format!("ERROR sauvegarde failover: {e}")),
+    }
+}
+
+/// Construit l'état publié après une activation réussie. Fonction pure hors
+/// I/O, utilisée par l'adaptateur et testable sans Tauri.
+fn failover_state_for(
+    primary_index: u32,
+    secondary_index: u32,
+    primary_name: String,
+    secondary_name: String,
+    outcome: routing::EnableDetails,
+) -> FailoverState {
+    let probe_targets = monitor::probe_list(std::slice::from_ref(&outcome.probe_target), "");
+    FailoverState {
+        config: FailoverConfig {
+            enabled: true,
+            primary_index,
+            secondary_index,
+            primary_name,
+            secondary_name,
+            primary_gateway: Some(outcome.primary_gateway),
+            primary_ip: Some(outcome.primary_ip),
+            probe_targets,
+        },
+        is_failed_over: false,
+        probe_measurable: true,
+        routing_ready: true,
+        failover_count: 0,
+        last_switch: "Never".to_string(),
+    }
+}
+
+impl EnablePorts {
+    fn production() -> Self {
+        Self {
+            elevate: Box::new(|| network::ensure_elevated().map_err(|e| e.to_string())),
+            resolve: Box::new(|target: &str| {
+                network::resolve_ipv4(target).map_err(|e| format!("{e:#}"))
+            }),
+            preflight_offload: production_preflight_offload,
+            details: Box::new(|| network::get_all_adapter_details().map_err(|e| format!("{e:#}"))),
+            apply: Box::new(|primary_index, secondary_index| {
+                Box::pin(async move { set_nominal_metrics(primary_index, secondary_index).await })
+            }),
+            persist: Box::new(production_persist_failover),
+            journal: None,
+        }
+    }
+}
+
+/// Adaptateur non-Tauri de l'activation utilisé par la commande. Il possède
+/// préflight (avant verrou), verrou, journal, application et publication;
+/// le guard du cœur reste tenu jusqu'à la persistance de l'état. `None`
+/// sélectionne les ports de production, `Some` les primitives de test.
+async fn enable_auto_failover_adapter<O, OF>(
+    state: &AppState,
+    primary_index: u32,
+    secondary_index: u32,
+    primary_name: String,
+    secondary_name: String,
+    ports: Option<EnablePorts>,
+    offload: O,
+) -> Result<FailoverState, String>
+where
+    O: FnOnce(Box<dyn FnOnce() -> Result<routing::EnableDetails, String> + Send>) -> OF,
+    OF: Future<Output = Result<routing::EnableDetails, String>>,
+{
+    logger::log_file(&format!(
+        "CMD enable_auto_failover: {primary_name}({primary_index}) -> {secondary_name}({secondary_index})"
+    ));
+
+    let ping_target = state.settings.read().await.ping_target.clone();
+    let apply_lock = state.apply_lock.clone();
+    let settings = state.settings.clone();
+    let monitor_state = state.monitor_state.clone();
+    let publish_primary_name = primary_name.clone();
+    let publish_secondary_name = secondary_name.clone();
+    let EnablePorts {
+        elevate,
+        resolve,
+        preflight_offload,
+        details,
+        apply,
+        persist,
+        journal,
+    } = ports.unwrap_or_else(EnablePorts::production);
+    let write: JournalFn = journal.unwrap_or_else(|| {
+        Box::new(move |details| {
+            routing::ensure_snapshot_from(details, [primary_index, secondary_index]).map(|_| ())
+        })
+    });
+    let preflight = EnablePreflight {
+        target: ping_target,
+        elevate,
+        resolve,
+        offload: preflight_offload,
+    };
+    let (outcome, guard) = routing::enable_auto_failover_core(
+        move || preflight.run(),
+        || apply_lock.lock(),
+        details,
+        move |details| {
+            let result = enable_details_for(details, primary_index, &primary_name);
+            if let Err(e) = &result {
+                logger::log_file(&format!("ERROR enable_auto_failover: {e}"));
+            }
+            result
+        },
+        write,
+        move || apply(primary_index, secondary_index),
+        offload,
+    )
+    .await?;
+
+    let next_failover = failover_state_for(
+        primary_index,
+        secondary_index,
+        publish_primary_name,
+        publish_secondary_name,
+        outcome,
+    );
+    let failover = {
+        let mut monitor = monitor_state.write().await;
+        monitor.failover = next_failover;
+        monitor.failover.clone()
+    };
+    persist(settings, failover.config.clone()).await;
+    drop(guard);
+    logger::log_file("CMD enable_auto_failover: OK");
+    Ok(failover)
 }
 
 // ─── Tauri Commands ───────────────────────────────────────────────
@@ -101,24 +499,12 @@ async fn disable_adapter(name: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn configure_load_balancing(primary_index: u32, secondary_index: u32) -> Result<(), String> {
-    logger::log_file(&format!(
-        "CMD configure_load_balancing: {primary_index} / {secondary_index}"
-    ));
-
-    // Ce n'est pas du load balancing: une destination ne suit qu'une seule
-    // interface, la plus basse métrique. C'est une répartition de priorité.
-    let result = blocking(move || {
-        network::configure_load_balancing(primary_index, secondary_index)
-            .map_err(|e| format!("{e:#}"))
-    })
-    .await;
-
-    log_unit_result(
-        &format!("configure_load_balancing({primary_index}, {secondary_index})"),
-        &result,
-    );
-    result
+async fn configure_load_balancing(
+    state: tauri::State<'_, AppState>,
+    primary_index: u32,
+    secondary_index: u32,
+) -> Result<(), String> {
+    configure_load_balancing_adapter(&state, primary_index, secondary_index, None, blocking).await
 }
 
 #[tauri::command]
@@ -129,148 +515,100 @@ async fn enable_auto_failover(
     primary_name: String,
     secondary_name: String,
 ) -> Result<FailoverState, String> {
-    logger::log_file(&format!(
-        "CMD enable_auto_failover: {primary_name}({primary_index}) -> {secondary_name}({secondary_index})"
-    ));
-
-    // Toute activation modifie la table de routage (métriques, routes):
-    // refusée sans élévation, avec un message clair plutôt qu'une sortie
-    // PowerShell tronquée.
-    network::ensure_elevated().map_err(|e| e.to_string())?;
-
-    // La route hôte de test exige une adresse IPv4 numérique: `route.exe`
-    // refuse un nom d'hôte. Sans résolution, chaque sonde échouerait et le
-    // failover basculerait sur le secondaire alors que le primaire répond.
-    let ping_target = state.settings.read().await.ping_target.clone();
-    let resolved = blocking({
-        let target = ping_target.clone();
-        move || network::resolve_ipv4(&target).map_err(|e| format!("{e:#}"))
-    })
-    .await;
-
-    let probe_target = match resolved {
-        Ok(ip) => ip,
-        Err(e) => {
-            let msg = format!(
-                "Cible de test '{ping_target}' introuvable en IPv4: \
-                 le failover automatique ne peut pas être activé ({e:#})"
-            );
-            logger::log_file(&format!("ERROR enable_auto_failover: {msg}"));
-            return Err(msg);
-        }
-    };
-
-    // Résolution des identifiants de route du primaire AVANT toute modification:
-    // sans IP ni passerelle, la route hôte de test ne peut pas être créée et le
-    // failover testerait la route par défaut, donc le secondaire. Mieux vaut
-    // refuser l'activation que d'activer un failover qui ne fonctionne pas.
-    let primary_details = blocking({
-        let name = primary_name.clone();
-        move || network::get_adapter_details(&name).map_err(|e| format!("{e:#}"))
-    })
-    .await?;
-
-    if primary_details.default_gateway.trim().is_empty() || primary_details.default_gateway == "N/A"
-    {
-        let msg = format!(
-            "Passerelle introuvable sur '{primary_name}' (if {primary_index}): \
-             le failover automatique ne peut pas être activé"
-        );
-        logger::log_file(&format!("ERROR enable_auto_failover: {msg}"));
-        return Err(msg);
-    }
-
-    if primary_details.ip_address.trim().is_empty() || primary_details.ip_address == "N/A" {
-        let msg = format!(
-            "Adresse IP introuvable sur '{primary_name}' (if {primary_index}): \
-             le failover automatique ne peut pas être activé"
-        );
-        logger::log_file(&format!("ERROR enable_auto_failover: {msg}"));
-        return Err(msg);
-    }
-
-    let gateway = primary_details.default_gateway.clone();
-    let primary_ip = primary_details.ip_address.clone();
-
-    // Deux à trois cibles: une cible unique qui filtre l'ICMP faisait basculer
-    // un primaire pourtant sain. Les secours complètent la cible de
-    // l'utilisateur, sans doublon.
-    let probe_targets = monitor::probe_list(std::slice::from_ref(&probe_target), "");
-
-    // Métriques initiales: primaire=10, secondaire=100. Un échec ici est
-    // remonté au frontend plutôt que d'ignoré: le failover resterait inactif
-    // côté table de routage alors que l'UI afficherait « standby ».
-    set_nominal_metrics(primary_index, secondary_index).await?;
-
-    let failover = {
-        let mut monitor = state.monitor_state.write().await;
-        monitor.failover = FailoverState {
-            config: FailoverConfig {
-                enabled: true,
-                primary_index,
-                secondary_index,
-                primary_name,
-                secondary_name,
-                primary_gateway: Some(gateway),
-                primary_ip: Some(primary_ip),
-                probe_targets,
-            },
-            is_failed_over: false,
-            failover_count: 0,
-            last_switch: "Never".to_string(),
-        };
-        monitor.failover.clone()
-    };
-
-    persist_failover(&state, &failover.config).await;
-    Ok(failover)
+    enable_auto_failover_adapter(
+        &state,
+        primary_index,
+        secondary_index,
+        primary_name,
+        secondary_name,
+        None,
+        blocking,
+    )
+    .await
 }
 
 #[tauri::command]
 async fn disable_auto_failover(state: tauri::State<'_, AppState>) -> Result<FailoverState, String> {
     logger::log_file("CMD disable_auto_failover");
 
-    // Désactivation et lecture de la bascule sous le MÊME verrou d'écriture.
-    // Le monitor vérifie `enabled` sous ce verrou avant de publier une bascule
-    // (voir monitor.rs): une bascule en cours d'application est donc soit vue
-    // ici et restaurée, soit annulée par le monitor. Le verrou est relâché
-    // avant toute I/O réseau.
-    let (was_failed_over, primary_idx, secondary_idx) = {
-        let mut monitor = state.monitor_state.write().await;
-        let was = monitor.failover.is_failed_over;
-        monitor.failover.config.enabled = false;
-        monitor.failover.is_failed_over = false;
-        (
-            was,
-            monitor.failover.config.primary_index,
-            monitor.failover.config.secondary_index,
-        )
-    };
     let mut restore_error: Option<String> = None;
 
-    if was_failed_over {
-        // Désactivation TOUJOURS effective, même si la restauration des
-        // métriques échoue: avec un `?` ici, la commande renverrait une
-        // erreur, le failover resterait actif et l'utilisateur ne pourrait
-        // plus jamais le couper. L'échec est loggé et signalé dans
-        // `last_switch`, la commande réussit pour que l'UI bascule.
-        let restore = set_nominal_metrics(primary_idx, secondary_idx).await;
+    // Sérialise la restauration avec un apply du monitor en cours: sans ce
+    // verrou, le monitor pouvait réappliquer une bascule après la restauration
+    // et écraser les métriques d'origine.
+    let _apply_guard = state.apply_lock.lock().await;
 
-        match restore {
-            Ok(()) => {
-                logger::log_file("CMD disable_auto_failover: restored primary metrics");
-            }
-            Err(e) => {
+    // Lecture stricte AVANT de désactiver l'état: si le journal est
+    // inutilisable, la commande échoue sans laisser `enabled=false` en mémoire
+    // alors que settings.json dit encore true. La restauration elle-même est
+    // faite après la publication de l'état, comme avant cette passe.
+    let outcome = restore_after_prepare(
+        || blocking(routing::prepare_restore),
+        || async {
+            let mut monitor = state.monitor_state.write().await;
+            monitor.failover.config.enabled = false;
+            (
+                monitor.failover.config.primary_index,
+                monitor.failover.config.secondary_index,
+                monitor.failover.is_failed_over,
+            )
+        },
+        |pending| blocking(move || Ok::<_, String>(pending.restore())),
+        set_nominal_metrics,
+    )
+    .await?;
+
+    match outcome {
+        RestoreOutcome::Report(report) => {
+            if !report.unavailable.is_empty() {
                 logger::log_file(&format!(
-                    "ERROR disable_auto_failover: restoration des metriques impossible: {e}"
+                    "WARN disable_auto_failover: carte(s) absente(s): {}",
+                    report.unavailable.join(", ")
                 ));
-                restore_error = Some(e);
+            }
+
+            if report.is_complete() {
+                logger::log_file(&format!(
+                    "CMD disable_auto_failover: {} métrique(s) d'origine restaurée(s)",
+                    report.restored
+                ));
+            } else {
+                // Désactivation TOUJOURS effective: l'échec est signalé dans
+                // `last_switch`, la commande réussit pour que l'UI bascule.
+                let mut details = report
+                    .failed
+                    .iter()
+                    .map(|link| format!("{}: {}", link.name, link.error))
+                    .collect::<Vec<_>>();
+                if !report.unavailable.is_empty() {
+                    details.push(format!(
+                        "carte(s) absente(s): {}",
+                        report.unavailable.join(", ")
+                    ));
+                }
+                let details = details.join("; ");
+                logger::log_file(&format!(
+                    "ERROR disable_auto_failover: restauration incomplète: {details}"
+                ));
+                restore_error = Some(details);
             }
         }
+        RestoreOutcome::Nominal(Ok(())) => {
+            logger::log_file("CMD disable_auto_failover: restored primary metrics");
+        }
+        RestoreOutcome::Nominal(Err(e)) => {
+            logger::log_file(&format!(
+                "ERROR disable_auto_failover: restoration des metriques impossible: {e}"
+            ));
+            restore_error = Some(e);
+        }
+        RestoreOutcome::Nothing => {}
     }
 
     let failover = {
         let mut monitor = state.monitor_state.write().await;
+        monitor.failover.is_failed_over = false;
+        monitor.failover.routing_ready = true;
         if let Some(e) = restore_error {
             monitor.failover.last_switch = format!(
                 "{} | WARN failover desactive mais metriques non restaurees: {e}",
@@ -489,12 +827,7 @@ async fn adb_status(state: tauri::State<'_, AppState>) -> Result<AdbStatus, Stri
 /// d'un failover pourtant actif.
 async fn persist_failover(state: &tauri::State<'_, AppState>, config: &FailoverConfig) {
     let mut settings = state.settings.write().await;
-    settings.failover = config.clone();
-
-    match settings.save() {
-        Ok(()) => logger::log_file("Failover enregistre dans settings.json"),
-        Err(e) => logger::log_file(&format!("ERROR sauvegarde failover: {e}")),
-    }
+    store_failover(&mut settings, config.clone(), |s| s.save());
 }
 
 /// Métrique IPv4 lue pour une interface, si la carte existe.
@@ -505,19 +838,26 @@ fn metric_of(details: &[AdapterDetails], interface_index: u32) -> Option<u32> {
         .and_then(|d| d.routing_metric)
 }
 
+/// Une reprise n'est fiable que si les deux métriques ont été lues.
+fn metrics_known(metrics: (Option<u32>, Option<u32>)) -> bool {
+    metrics.0.is_some() && metrics.1.is_some()
+}
+
 /// État failover restauré depuis `settings.json`, réaligné sur la table de
 /// routage réelle.
 ///
 /// La lecture des métriques demande une élévation: sans elle, l'état est
 /// repris tel quel plutôt que d'être deviné.
-fn restore_failover(config: &FailoverConfig) -> FailoverState {
+/// Le booléen dit si les deux métriques ont réellement été lues: sans cette
+/// information, le démarrage ne doit pas capturer des valeurs supposées.
+fn restore_failover(config: &FailoverConfig) -> (FailoverState, bool) {
     let state = FailoverState {
         config: config.clone(),
         ..FailoverState::default()
     };
 
     if !config.enabled {
-        return state;
+        return (state, true);
     }
 
     logger::log_file(&format!(
@@ -527,19 +867,22 @@ fn restore_failover(config: &FailoverConfig) -> FailoverState {
 
     if !network::is_elevated() {
         logger::log_file("WARN reprise failover: sans elevation, metriques non relues");
-        return state;
+        return (state, false);
     }
 
-    let metrics = match network::get_all_adapter_details() {
-        Ok(details) => (
-            metric_of(&details, config.primary_index),
-            metric_of(&details, config.secondary_index),
-        ),
+    let (metrics, known) = match network::get_all_adapter_details() {
+        Ok(details) => {
+            let metrics = (
+                metric_of(&details, config.primary_index),
+                metric_of(&details, config.secondary_index),
+            );
+            (metrics, metrics_known(metrics))
+        }
         Err(e) => {
             logger::log_file(&format!(
                 "ERROR reprise failover: lecture des metriques: {e:#}"
             ));
-            (None, None)
+            ((None, None), false)
         }
     };
 
@@ -547,32 +890,79 @@ fn restore_failover(config: &FailoverConfig) -> FailoverState {
     if let Some(line) = message {
         logger::log_file(&line);
     }
-    restored
+    (restored, known)
 }
 
-/// Rétablit les métriques nominales (primaire=10, secondaire=100) si un
-/// failover est actif. Appelé à la sortie de l'app.
-async fn restore_nominal_metrics_if_failed_over(app: &tauri::AppHandle) {
+/// Une capture de démarrage n'est sûre que si la table a été lue et que le
+/// failover n'était pas déjà basculé.
+fn can_capture_startup(metrics_known: bool, failed_over: bool) -> bool {
+    metrics_known && !failed_over
+}
+
+/// Restaure les métriques d'origine à la sortie de l'app.
+///
+/// Le journal est prioritaire: il contient les valeurs d'avant l'application,
+/// même si le failover n'était pas basculé (mode priorité). Sans journal, on
+/// retombe sur l'ancien comportement nominal pour une configuration héritée.
+async fn restore_routing_on_exit(app: &tauri::AppHandle) {
     let state = app.state::<AppState>();
-    let (failed_over, primary_idx, secondary_idx) = {
-        let monitor = state.monitor_state.read().await;
-        (
-            monitor.failover.is_failed_over,
-            monitor.failover.config.primary_index,
-            monitor.failover.config.secondary_index,
-        )
+    let _apply_guard = state.apply_lock.lock().await;
+    let outcome = match restore_after_prepare(
+        || blocking(routing::prepare_restore),
+        || async {
+            let monitor = state.monitor_state.read().await;
+            (
+                monitor.failover.config.primary_index,
+                monitor.failover.config.secondary_index,
+                monitor.failover.is_failed_over,
+            )
+        },
+        |pending| blocking(move || Ok::<_, String>(pending.restore())),
+        set_nominal_metrics,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(RestoreFailure::Prepare(e)) => {
+            logger::log_file(&format!("ERROR CMD quit: lecture du journal routing: {e}"));
+            return;
+        }
+        Err(RestoreFailure::Restore(e)) => {
+            logger::log_file(&format!("ERROR CMD quit: restauration routing: {e}"));
+            return;
+        }
     };
-    if !failed_over {
-        return;
-    }
 
-    let result = set_nominal_metrics(primary_idx, secondary_idx).await;
-
-    match result {
-        Ok(()) => logger::log_file("CMD quit: métriques nominales restaurées"),
-        Err(e) => logger::log_file(&format!(
+    match outcome {
+        RestoreOutcome::Report(report) => {
+            if report.is_complete() {
+                logger::log_file(&format!(
+                    "CMD quit: {} métrique(s) d'origine restaurée(s)",
+                    report.restored
+                ));
+            } else {
+                logger::log_file(&format!(
+                    "ERROR CMD quit: restauration incomplète ({} échec(s), {} absente(s)), journal conservé",
+                    report.failed.len(),
+                    report.unavailable.len()
+                ));
+            }
+            // Journal restauré (complet) ou conservé (échecs): disable relira un
+            // état cohérent sous le même verrou, sans repli nominal.
+            let mut monitor = state.monitor_state.write().await;
+            monitor.failover.is_failed_over = false;
+            monitor.failover.routing_ready = true;
+        }
+        RestoreOutcome::Nominal(Ok(())) => {
+            logger::log_file("CMD quit: métriques nominales restaurées");
+            let mut monitor = state.monitor_state.write().await;
+            monitor.failover.is_failed_over = false;
+            monitor.failover.routing_ready = true;
+        }
+        RestoreOutcome::Nominal(Err(e)) => logger::log_file(&format!(
             "ERROR CMD quit: restauration des métriques impossible: {e}"
         )),
+        RestoreOutcome::Nothing => {}
     }
 }
 
@@ -593,8 +983,13 @@ pub fn run() {
     // affichait « aucun failover » alors que le secondaire restait
     // prioritaire. Config relue dans settings.json et réalignée sur les
     // métriques réellement en place.
+    let (restored_failover, startup_metrics_known) = restore_failover(&loaded_settings.failover);
+    // Une bascule reprise sans journal ne doit pas être figée comme origine:
+    // les métriques lues (souvent 10/100) sont celles de l'application. Il en
+    // va de même si la reprise n'a pas pu lire la table.
+    let startup_failed_over = restored_failover.is_failed_over;
     let monitor_state = Arc::new(RwLock::new(MonitorState {
-        failover: restore_failover(&loaded_settings.failover),
+        failover: restored_failover,
         ..MonitorState::default()
     }));
 
@@ -619,7 +1014,9 @@ pub fn run() {
         logger::log_file("WARN nettoyage des routes orphelines saute: pas d'eleveation");
     }
 
+    let startup_failover = loaded_settings.failover.clone();
     let settings = Arc::new(RwLock::new(loaded_settings));
+    let apply_lock = Arc::new(Mutex::new(()));
 
     tauri::Builder::default()
         // Doit être enregistré en premier: le plugin prend le verrou d'instance
@@ -636,6 +1033,7 @@ pub fn run() {
         .manage(AppState {
             monitor_state: monitor_state.clone(),
             settings: settings.clone(),
+            apply_lock: apply_lock.clone(),
         })
         .invoke_handler(tauri::generate_handler![
             list_adapters,
@@ -657,6 +1055,90 @@ pub fn run() {
             get_all_adapter_details,
         ])
         .setup(move |app| {
+            // ── Restauration des métriques d'origine après un arrêt brutal ──
+            // Exécutée dans `setup`, APRÈS le verrou d'instance unique: un
+            // second lancement ne doit pas restaurer les métriques du premier.
+            // Le journal est écrit avant chaque application: s'il existe alors
+            // que le failover est désactivé, l'app n'a pas pu restaurer.
+            let journal = routing::RoutingSnapshot::load();
+            if let Some(snapshot) = &journal {
+                if startup_failover.enabled {
+                    let covered = snapshot.covers([
+                        startup_failover.primary_index,
+                        startup_failover.secondary_index,
+                    ]);
+                    if covered {
+                        logger::log_file("Routing: journal conservé, failover actif");
+                    } else {
+                        logger::log_file(
+                            "WARN Routing: journal ne correspond pas à la paire failover, conservé",
+                        );
+                    }
+                } else if !network::is_elevated() {
+                    logger::log_file(
+                        "WARN Routing: métriques d'origine en attente de restauration (élévation requise)",
+                    );
+                } else {
+                    // Une seule lecture: on restaure exactement le snapshot
+                    // inspecté ci-dessus, sans relire le journal entre-temps.
+                    let report = routing::restore(snapshot);
+                    if report.is_complete() {
+                        logger::log_file(&format!(
+                            "Routing: {} métrique(s) d'origine restaurée(s) au démarrage",
+                            report.restored
+                        ));
+                    } else {
+                        logger::log_file(&format!(
+                            "ERROR Routing: restauration au démarrage incomplète ({} échec(s), {} absente(s)), journal conservé",
+                            report.failed.len(),
+                            report.unavailable.len()
+                        ));
+                    }
+                }
+            }
+
+            // Un failover déjà activé dans settings.json n'appelle pas
+            // `enable_auto_failover`: sans journal, la première bascule de la
+            // session écraserait les métriques d'origine sans les avoir lues.
+            if startup_failover.enabled && network::is_elevated() {
+                let indexes = [
+                    startup_failover.primary_index,
+                    startup_failover.secondary_index,
+                ];
+                // Le journal d'un crash précédent couvre déjà la paire: ne pas
+                // payer une requête PowerShell pour le relire.
+                let already = journal
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.covers(indexes));
+                if !already
+                    && !can_capture_startup(startup_metrics_known, startup_failed_over)
+                {
+                    // Reprise non fiable: les métriques en place ne sont pas
+                    // forcément les originales. Ne pas les figer comme
+                    // telles; le monitor bloquera toute nouvelle bascule.
+                    logger::log_file(
+                        "WARN Routing: failover actif sans journal et reprise non fiable; aucune capture, bascule bloquée",
+                    );
+                } else if !already {
+                    match network::get_all_adapter_details() {
+                        Ok(details) => {
+                            if let Err(e) = routing::ensure_snapshot_from(&details, indexes) {
+                                logger::log_file(&format!(
+                                    "ERROR Routing: journal de démarrage non créé: {e}"
+                                ));
+                            }
+                        }
+                        Err(e) => logger::log_file(&format!(
+                            "WARN Routing: détails indisponibles, journal de démarrage non créé: {e:#}"
+                        )),
+                    }
+                }
+            } else if startup_failover.enabled {
+                logger::log_file(
+                    "WARN Routing: failover actif sans journal et sans élévation; bascule bloquée",
+                );
+            }
+
             // ── System Tray ──
             let show_i = MenuItemBuilder::with_id("show", "Afficher DualLink").build(app)?;
             let quit_i = MenuItemBuilder::with_id("quit", "Quitter").build(app)?;
@@ -689,7 +1171,7 @@ pub fn run() {
                         // après la fermeture de l'app.
                         let app_handle = app.clone();
                         tauri::async_runtime::spawn(async move {
-                            restore_nominal_metrics_if_failed_over(&app_handle).await;
+                            restore_routing_on_exit(&app_handle).await;
                             if let Some(w) = app_handle.get_webview_window("main") {
                                 let _ = w.destroy();
                             }
@@ -737,10 +1219,646 @@ pub fn run() {
 
             // ── Start background monitoring ──
             let handle = app.handle().clone();
-            monitor::start_monitor(handle, monitor_state, settings);
+            monitor::start_monitor(handle, monitor_state, settings, apply_lock);
 
             Ok(())
         })
         .run(tauri::generate_context!())
         .expect("error while running DualLink");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        can_capture_startup, configure_load_balancing_adapter, enable_auto_failover_adapter,
+        enable_details_for, failover_state_for, metrics_known, production_preflight_offload,
+        restore_after_prepare, store_failover, take_core_called, AppState, ConfigurePorts,
+        EnablePorts, EnablePreflight, RestoreOutcome,
+    };
+    use crate::monitor::{FailoverConfig, MonitorState, Settings};
+    use crate::network::AdapterDetails;
+    use crate::routing::{EnableDetails, RestoreReport};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock};
+    use std::time::Duration;
+    use tokio::sync::{Mutex, RwLock};
+
+    fn primary(gateway: &str, ip: &str) -> AdapterDetails {
+        AdapterDetails {
+            name: "Wi-Fi".to_string(),
+            interface_index: 7,
+            status: "Up".to_string(),
+            description: "desc".to_string(),
+            mac_address: "N/A".to_string(),
+            speed: "N/A".to_string(),
+            ip_address: ip.to_string(),
+            subnet_mask: Some("255.255.255.0".to_string()),
+            default_gateway: gateway.to_string(),
+            dns_servers: "N/A".to_string(),
+            dhcp_enabled: Some(true),
+            routing_metric: Some(25),
+            automatic_metric: Some(false),
+            details_known: true,
+        }
+    }
+
+    #[test]
+    fn validation_activation_refuse_une_carte_primaire_absente() {
+        let details = vec![primary("192.168.1.1", "192.168.1.10")];
+
+        let err = enable_details_for(&details, 12, "Ethernet").unwrap_err();
+
+        assert!(err.contains("Carte primaire introuvable"), "{err}");
+    }
+
+    #[test]
+    fn validation_activation_refuse_une_passerelle_manquante() {
+        let details = vec![primary("N/A", "192.168.1.10")];
+
+        let err = enable_details_for(&details, 7, "Wi-Fi").unwrap_err();
+
+        assert!(err.contains("Passerelle introuvable"), "{err}");
+    }
+
+    #[test]
+    fn validation_activation_refuse_une_ip_manquante() {
+        let details = vec![primary("192.168.1.1", "N/A")];
+
+        let err = enable_details_for(&details, 7, "Wi-Fi").unwrap_err();
+
+        assert!(err.contains("Adresse IP introuvable"), "{err}");
+    }
+
+    #[test]
+    fn validation_activation_retourne_passerelle_et_ip() {
+        let details = vec![primary("192.168.1.1", "192.168.1.10")];
+
+        let result = enable_details_for(&details, 7, "Wi-Fi").unwrap();
+
+        assert_eq!(result.primary_gateway, "192.168.1.1");
+        assert_eq!(result.primary_ip, "192.168.1.10");
+    }
+
+    #[test]
+    fn publication_construit_probe_list_et_failover_state() {
+        let state = failover_state_for(
+            7,
+            12,
+            "Wi-Fi".to_string(),
+            "Ethernet".to_string(),
+            EnableDetails {
+                probe_target: "1.1.1.1".to_string(),
+                primary_gateway: "192.168.1.1".to_string(),
+                primary_ip: "192.168.1.10".to_string(),
+            },
+        );
+
+        assert!(state.config.enabled);
+        assert_eq!(state.config.primary_index, 7);
+        assert_eq!(state.config.secondary_index, 12);
+        assert_eq!(state.config.primary_gateway.as_deref(), Some("192.168.1.1"));
+        assert_eq!(state.config.primary_ip.as_deref(), Some("192.168.1.10"));
+        assert!(state.config.probe_targets.iter().any(|t| t == "1.1.1.1"));
+        assert!(!state.is_failed_over);
+        assert!(state.routing_ready);
+    }
+
+    #[test]
+    fn publication_sauvegarde_apres_avoir_ecrit_la_configuration() {
+        let mut settings = Settings::default();
+        let saved = Arc::new(AtomicBool::new(false));
+        let saved_flag = saved.clone();
+        let config = FailoverConfig {
+            enabled: true,
+            primary_index: 7,
+            secondary_index: 12,
+            ..FailoverConfig::default()
+        };
+
+        store_failover(&mut settings, config, move |snapshot| {
+            assert!(snapshot.failover.enabled);
+            saved_flag.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+
+        assert!(saved.load(Ordering::SeqCst));
+        assert!(settings.failover.enabled);
+        assert_eq!(settings.failover.primary_index, 7);
+    }
+
+    #[test]
+    fn production_preflight_offload_execute() {
+        let result = tauri::async_runtime::block_on(production_preflight_offload(Box::new(|| {
+            Ok("203.0.113.1".to_string())
+        })))
+        .unwrap();
+
+        assert_eq!(result, "203.0.113.1");
+    }
+
+    #[test]
+    fn capture_de_demarrage_exige_une_reprise_fiable() {
+        assert!(!can_capture_startup(false, false));
+        assert!(!can_capture_startup(true, true));
+        assert!(!can_capture_startup(false, true));
+        assert!(can_capture_startup(true, false));
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+    }
+
+    fn command_body<'a>(source: &'a str, name: &str) -> &'a str {
+        let marker = format!("async fn {name}(");
+        let start = source
+            .find(&marker)
+            .unwrap_or_else(|| panic!("commande {name} absente"));
+        let tail = &source[start..];
+        let end = tail.find("\n#[tauri::command]").unwrap_or(tail.len());
+        &tail[..end]
+    }
+
+    /// Corps d'une fonction, accolades comprises exclues. Le body doit être
+    /// une expression unique: toute instruction ajoutée après la délégation
+    /// change la chaîne compacte et casse le test.
+    fn command_expression(source: &str, name: &str) -> String {
+        let command = command_body(source, name);
+        let open = command.find('{').expect("corps de commande absent");
+        let mut depth = 0usize;
+        let mut end = None;
+        for (offset, ch) in command[open..].char_indices() {
+            match ch {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(open + offset);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = end.expect("accolade fermante absente");
+        command[open + 1..end]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    }
+
+    #[test]
+    fn wrappers_deleguent_exactement_aux_adaptateurs() {
+        let source = include_str!("lib.rs");
+
+        assert_eq!(
+            command_expression(source, "configure_load_balancing"),
+            "configure_load_balancing_adapter(&state,primary_index,secondary_index,None,blocking).await",
+            "le corps de configure_load_balancing doit être uniquement sa délégation"
+        );
+        assert_eq!(
+            command_expression(source, "enable_auto_failover"),
+            "enable_auto_failover_adapter(&state,primary_index,secondary_index,primary_name,secondary_name,None,blocking,).await",
+            "le corps de enable_auto_failover doit être uniquement sa délégation"
+        );
+    }
+
+    #[test]
+    fn preflight_activation_utilise_l_offload_injecte() {
+        let offloaded = Arc::new(AtomicBool::new(false));
+        let flag = offloaded.clone();
+
+        let result = tauri::async_runtime::block_on(
+            EnablePreflight {
+                target: "1.1.1.1".to_string(),
+                elevate: || Ok(()),
+                resolve: |_: &str| Ok("192.168.1.1".to_string()),
+                offload: move |task: Box<dyn FnOnce() -> Result<String, String> + Send>| {
+                    flag.store(true, Ordering::SeqCst);
+                    async move { task() }
+                },
+            }
+            .run(),
+        );
+
+        assert_eq!(result.unwrap(), "192.168.1.1");
+        assert!(offloaded.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn erreur_de_lecture_bloque_publication_restauration_et_repli() {
+        let mut published = false;
+        let mut restored = false;
+        let mut nominal = false;
+
+        let result = runtime().block_on(restore_after_prepare(
+            || async { Err::<Option<u32>, String>("journal corrompu".to_string()) },
+            || async {
+                published = true;
+                (7, 12, true)
+            },
+            |_| async {
+                restored = true;
+                Ok::<_, String>(RestoreReport::default())
+            },
+            |_, _| async {
+                nominal = true;
+                Ok::<(), String>(())
+            },
+        ));
+
+        assert!(result.is_err());
+        assert!(!published);
+        assert!(!restored);
+        assert!(!nominal);
+    }
+
+    #[test]
+    fn publication_precede_la_restauration() {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let publish_events = Rc::clone(&events);
+        let restore_events = Rc::clone(&events);
+
+        let outcome = runtime()
+            .block_on(restore_after_prepare(
+                || async { Ok::<_, String>(Some(7)) },
+                || async {
+                    publish_events.borrow_mut().push("publish");
+                    (7, 12, false)
+                },
+                |_| async {
+                    restore_events.borrow_mut().push("restore");
+                    Ok::<_, String>(RestoreReport::default())
+                },
+                |_, _| async { Ok::<(), String>(()) },
+            ))
+            .unwrap();
+
+        assert!(matches!(outcome, RestoreOutcome::Report(_)));
+        assert_eq!(*events.borrow(), ["publish", "restore"]);
+    }
+
+    #[test]
+    fn repli_nominal_seulement_sans_journal_et_apres_bascule() {
+        let mut restored = false;
+        let nominal = Rc::new(Cell::new(false));
+        let nominal_flag = Rc::clone(&nominal);
+
+        let outcome = runtime()
+            .block_on(restore_after_prepare(
+                || async { Ok::<_, String>(None::<u32>) },
+                || async { (7, 12, true) },
+                |_| async {
+                    restored = true;
+                    Ok::<_, String>(RestoreReport::default())
+                },
+                move |primary, secondary| async move {
+                    nominal_flag.set(true);
+                    assert_eq!([primary, secondary], [7, 12]);
+                    Ok::<(), String>(())
+                },
+            ))
+            .unwrap();
+
+        assert!(matches!(outcome, RestoreOutcome::Nominal(Ok(()))));
+        assert!(!restored);
+        assert!(nominal.get());
+    }
+
+    #[test]
+    fn reprise_exige_les_deux_metriques() {
+        assert!(!metrics_known((None, None)));
+        assert!(!metrics_known((Some(10), None)));
+        assert!(!metrics_known((None, Some(100))));
+        assert!(metrics_known((Some(10), Some(100))));
+        assert!(metrics_known((Some(0), Some(100))));
+    }
+
+    fn app_state() -> AppState {
+        AppState {
+            monitor_state: Arc::new(RwLock::new(MonitorState::default())),
+            settings: Arc::new(RwLock::new(Settings::default())),
+            apply_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    #[test]
+    fn command_configure_adapter_journal_et_application_meme_thread() {
+        let _ = take_core_called();
+        let state = app_state();
+        let journal_thread = Arc::new(OnceLock::new());
+        let apply_thread = Arc::new(OnceLock::new());
+        let journal_slot = journal_thread.clone();
+        let apply_slot = apply_thread.clone();
+        let journaled = Arc::new(AtomicBool::new(false));
+        let journal_flag = journaled.clone();
+        let apply_journal = journaled.clone();
+        let read = Arc::new(AtomicBool::new(false));
+        let read_flag = read.clone();
+        let applied = Arc::new(AtomicBool::new(false));
+        let applied_flag = applied.clone();
+
+        let ports = ConfigurePorts {
+            preflight: Box::new(|| Ok(())),
+            details: Box::new(move || {
+                read_flag.store(true, Ordering::SeqCst);
+                Ok(Vec::new())
+            }),
+            journal: Some(Box::new(move |_: &[AdapterDetails]| {
+                let _ = journal_slot.set(std::thread::current().id());
+                journal_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            })),
+            apply: Box::new(move |_, _| {
+                if !apply_journal.load(Ordering::SeqCst) {
+                    return Err("application avant journal".to_string());
+                }
+                let _ = apply_slot.set(std::thread::current().id());
+                applied_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+        };
+
+        tauri::async_runtime::block_on(configure_load_balancing_adapter(
+            &state,
+            7,
+            12,
+            Some(ports),
+            crate::blocking,
+        ))
+        .unwrap();
+
+        assert!(take_core_called(), "le cœur doit être appelé");
+        assert!(read.load(Ordering::SeqCst));
+        assert!(journaled.load(Ordering::SeqCst));
+        assert_eq!(journal_thread.get(), apply_thread.get());
+        assert!(applied.load(Ordering::SeqCst));
+        assert!(
+            state.apply_lock.try_lock().is_ok(),
+            "le guard doit être rendu"
+        );
+    }
+
+    #[test]
+    fn command_configure_adapter_echec_journal_bloque_application() {
+        let state = app_state();
+        let applied = Arc::new(AtomicBool::new(false));
+        let applied_flag = applied.clone();
+        let ports = ConfigurePorts {
+            preflight: Box::new(|| Ok(())),
+            details: Box::new(|| Ok(Vec::new())),
+            journal: Some(Box::new(|_: &[AdapterDetails]| Err("journal".to_string()))),
+            apply: Box::new(move |_, _| {
+                applied_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            }),
+        };
+
+        let result = tauri::async_runtime::block_on(configure_load_balancing_adapter(
+            &state,
+            7,
+            12,
+            Some(ports),
+            crate::blocking,
+        ));
+
+        assert!(result.is_err());
+        assert!(!applied.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn command_enable_adapter_offloade_ecriture_et_publie() {
+        let _ = take_core_called();
+        let state = app_state();
+        let journaled = Arc::new(AtomicBool::new(false));
+        let applied = Arc::new(AtomicBool::new(false));
+        let persisted = Arc::new(AtomicBool::new(false));
+        let journal_thread = Arc::new(OnceLock::new());
+        let apply_thread = Arc::new(OnceLock::new());
+        let journal_slot = journal_thread.clone();
+        let apply_slot = apply_thread.clone();
+        let journal_flag = journaled.clone();
+        let apply_journal = journaled.clone();
+        let applied_flag = applied.clone();
+        let persist_flag = persisted.clone();
+        let read = Arc::new(AtomicBool::new(false));
+        let read_flag = read.clone();
+        let lock_for_persist = state.apply_lock.clone();
+
+        let ports = EnablePorts {
+            elevate: Box::new(|| Ok(())),
+            resolve: Box::new(|_: &str| Ok("203.0.113.1".to_string())),
+            preflight_offload: production_preflight_offload,
+            details: Box::new(move || {
+                read_flag.store(true, Ordering::SeqCst);
+                Ok(vec![primary("192.168.1.1", "192.168.1.10")])
+            }),
+            apply: Box::new(move |_, _| {
+                let apply_journal = apply_journal.clone();
+                let apply_slot = apply_slot.clone();
+                let applied_flag = applied_flag.clone();
+                Box::pin(async move {
+                    if !apply_journal.load(Ordering::SeqCst) {
+                        return Err("application avant journal".to_string());
+                    }
+                    let _ = apply_slot.set(std::thread::current().id());
+                    applied_flag.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+            }),
+            persist: Box::new(move |_settings, config| {
+                let persist_flag = persist_flag.clone();
+                let lock_for_persist = lock_for_persist.clone();
+                Box::pin(async move {
+                    assert!(config.enabled, "la configuration publiée doit être active");
+                    assert!(
+                        lock_for_persist.try_lock().is_err(),
+                        "le guard doit rester tenu pendant la persistance"
+                    );
+                    persist_flag.store(true, Ordering::SeqCst);
+                })
+            }),
+            journal: Some(Box::new(move |_: &[AdapterDetails]| {
+                let _ = journal_slot.set(std::thread::current().id());
+                journal_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            })),
+        };
+
+        let failover = tauri::async_runtime::block_on(enable_auto_failover_adapter(
+            &state,
+            7,
+            12,
+            "Wi-Fi".to_string(),
+            "Ethernet".to_string(),
+            Some(ports),
+            crate::blocking,
+        ))
+        .unwrap();
+
+        assert!(take_core_called(), "le cœur doit être appelé");
+        assert!(read.load(Ordering::SeqCst));
+        assert!(journaled.load(Ordering::SeqCst));
+        assert!(applied.load(Ordering::SeqCst));
+        assert!(persisted.load(Ordering::SeqCst));
+        assert_ne!(
+            journal_thread.get().copied(),
+            apply_thread.get().copied(),
+            "l'écriture doit être offloadée hors de la tâche d'application"
+        );
+        assert!(failover.config.enabled);
+        assert_eq!(failover.config.primary_index, 7);
+        let monitor = tauri::async_runtime::block_on(state.monitor_state.read());
+        assert!(monitor.failover.config.enabled);
+        assert_eq!(
+            monitor.failover.config.primary_gateway.as_deref(),
+            Some("192.168.1.1")
+        );
+        assert!(
+            state.apply_lock.try_lock().is_ok(),
+            "le guard doit être rendu"
+        );
+    }
+
+    #[test]
+    fn command_enable_adapter_preflight_refuse_sans_verrou() {
+        let state = app_state();
+        let journaled = Arc::new(AtomicBool::new(false));
+        let applied = Arc::new(AtomicBool::new(false));
+        let persisted = Arc::new(AtomicBool::new(false));
+        let journal_flag = journaled.clone();
+        let apply_flag = applied.clone();
+        let persist_flag = persisted.clone();
+        let ports = EnablePorts {
+            elevate: Box::new(|| Err("élévation".to_string())),
+            resolve: Box::new(|_: &str| Ok("203.0.113.1".to_string())),
+            preflight_offload: production_preflight_offload,
+            details: Box::new(|| Ok(vec![primary("192.168.1.1", "192.168.1.10")])),
+            apply: Box::new(move |_, _| {
+                apply_flag.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }),
+            persist: Box::new(move |_settings, _config| {
+                persist_flag.store(true, Ordering::SeqCst);
+                Box::pin(async {})
+            }),
+            journal: Some(Box::new(move |_: &[AdapterDetails]| {
+                journal_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            })),
+        };
+
+        tauri::async_runtime::block_on(async {
+            let _guard = state.apply_lock.lock().await;
+            let result = tokio::time::timeout(
+                Duration::from_millis(100),
+                enable_auto_failover_adapter(
+                    &state,
+                    7,
+                    12,
+                    "Wi-Fi".to_string(),
+                    "Ethernet".to_string(),
+                    Some(ports),
+                    crate::blocking,
+                ),
+            )
+            .await;
+            assert!(
+                result.is_ok(),
+                "le préflight ne doit pas attendre le verrou"
+            );
+            assert!(result.unwrap().is_err());
+        });
+
+        assert!(!journaled.load(Ordering::SeqCst));
+        assert!(!applied.load(Ordering::SeqCst));
+        assert!(!persisted.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn command_enable_adapter_refuse_details_invalides_avant_journal() {
+        let state = app_state();
+        let journaled = Arc::new(AtomicBool::new(false));
+        let applied = Arc::new(AtomicBool::new(false));
+        let persisted = Arc::new(AtomicBool::new(false));
+        let journal_flag = journaled.clone();
+        let apply_flag = applied.clone();
+        let persist_flag = persisted.clone();
+        let ports = EnablePorts {
+            elevate: Box::new(|| Ok(())),
+            resolve: Box::new(|_: &str| Ok("203.0.113.1".to_string())),
+            preflight_offload: production_preflight_offload,
+            details: Box::new(|| Ok(vec![primary("N/A", "192.168.1.10")])),
+            apply: Box::new(move |_, _| {
+                apply_flag.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }),
+            persist: Box::new(move |_settings, _config| {
+                persist_flag.store(true, Ordering::SeqCst);
+                Box::pin(async {})
+            }),
+            journal: Some(Box::new(move |_: &[AdapterDetails]| {
+                journal_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            })),
+        };
+
+        let result = tauri::async_runtime::block_on(enable_auto_failover_adapter(
+            &state,
+            7,
+            12,
+            "Wi-Fi".to_string(),
+            "Ethernet".to_string(),
+            Some(ports),
+            crate::blocking,
+        ));
+
+        assert!(result.is_err());
+        assert!(!journaled.load(Ordering::SeqCst));
+        assert!(!applied.load(Ordering::SeqCst));
+        assert!(!persisted.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn command_enable_adapter_echec_journal_bloque_application_et_publication() {
+        let state = app_state();
+        let applied = Arc::new(AtomicBool::new(false));
+        let persisted = Arc::new(AtomicBool::new(false));
+        let apply_flag = applied.clone();
+        let persist_flag = persisted.clone();
+        let ports = EnablePorts {
+            elevate: Box::new(|| Ok(())),
+            resolve: Box::new(|_: &str| Ok("203.0.113.1".to_string())),
+            preflight_offload: production_preflight_offload,
+            details: Box::new(|| Ok(vec![primary("192.168.1.1", "192.168.1.10")])),
+            apply: Box::new(move |_, _| {
+                apply_flag.store(true, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }),
+            persist: Box::new(move |_settings, _config| {
+                persist_flag.store(true, Ordering::SeqCst);
+                Box::pin(async {})
+            }),
+            journal: Some(Box::new(|_: &[AdapterDetails]| Err("journal".to_string()))),
+        };
+
+        let result = tauri::async_runtime::block_on(enable_auto_failover_adapter(
+            &state,
+            7,
+            12,
+            "Wi-Fi".to_string(),
+            "Ethernet".to_string(),
+            Some(ports),
+            crate::blocking,
+        ));
+
+        assert!(result.is_err());
+        assert!(!applied.load(Ordering::SeqCst));
+        assert!(!persisted.load(Ordering::SeqCst));
+        let monitor = tauri::async_runtime::block_on(state.monitor_state.read());
+        assert!(!monitor.failover.config.enabled);
+    }
 }

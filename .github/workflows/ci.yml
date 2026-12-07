@@ -30,6 +30,24 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      # Check-only: aucune correction automatique, une erreur JS bloque la CI.
+      - name: Lint JavaScript
+        run: npm run lint:js
+
+      # `frontendDist` (../dist) est produit ici: le crate Rust le lit pour
+      # compiler. Un build cassé ne doit plus attendre la release.
+      - name: Build frontend
+        run: npm run build
+
+      # Test du rendu textuel du mode Expert, sans DOM ni dépendance réseau.
+      - name: Test Expert formatting
+        run: npm test
+
+      # Les dépendances de production seulement; les outils de build restent
+      # hors du périmètre audité.
+      - name: Audit production dependencies
+        run: npm audit --omit=dev
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -39,14 +57,6 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
-
-      # `frontendDist` (../dist) doit exister pour compiler le crate; un
-      # placeholder suffit, ce workflow ne construit pas le frontend.
-      - name: Create frontend placeholder
-        shell: bash
-        run: |
-          mkdir -p dist
-          [ -f dist/index.html ] || printf '<!doctype html><title>placeholder</title>' > dist/index.html
 
       - name: Check Rust formatting
         run: cargo fmt --manifest-path src-tauri/Cargo.toml --check

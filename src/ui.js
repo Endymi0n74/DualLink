@@ -1,4 +1,5 @@
 import * as api from './api.js';
+import { expertDhcpField, expertMaskField, expertMetricField } from './format.js';
 
 let adapters = [];
 let currentMode = 'none';
@@ -53,7 +54,7 @@ const LOGO_SVG = '<svg class="header-logo" viewBox="0 0 48 48" fill="none" aria-
 export async function loadAppVersion() {
   try {
     appVersion = 'v' + await api.getAppVersion();
-  } catch (e) {
+  } catch {
     appVersion = '';
   }
 }
@@ -64,7 +65,7 @@ export async function loadAppVersion() {
 export async function loadElevationStatus() {
   try {
     isElevated = await api.getElevationStatus();
-  } catch (e) {
+  } catch {
     isElevated = true;
   }
 }
@@ -160,22 +161,37 @@ function renderStatus() {
 function failoverSignature() {
   if (!failoverState || !failoverState.config) return 'none';
   const c = failoverState.config;
-  return [c.enabled, failoverState.is_failed_over, failoverState.failover_count,
-    c.primary_name, c.secondary_name, (c.probe_targets || []).join(',')].join('|');
+  return [c.enabled, failoverState.is_failed_over, failoverState.probe_measurable,
+    failoverState.routing_ready, failoverState.failover_count, c.primary_name, c.secondary_name,
+    (c.probe_targets || []).join(',')].join('|');
 }
 
 function renderFailoverBanner() {
   if (!failoverState || !failoverState.config || !failoverState.config.enabled) return '';
   const active = failoverState.is_failed_over;
+  // Un payload antérieur aux champs n'a ni `probe_measurable` ni
+  // `routing_ready`: les considérer vrais évite une alerte mensongère.
+  const measurable = failoverState.probe_measurable !== false;
+  const routingReady = failoverState.routing_ready !== false;
   // Les cibles sondées sont montrées: deux adresses publiques interrogées
   // toutes les 5 s ne doivent pas être invisibles pour l'utilisateur.
   const probes = (failoverState.config.probe_targets || []).map(escapeHtml).join(', ');
-  return '<div class="failover-banner ' + (active ? 'failover-active' : 'failover-standby') + '">'
-    + '<span class="failover-banner-icon">' + (active ? '⚡' : '🛡️') + '</span>'
-    + '<span class="failover-banner-text">'
-    + (active
+  const cls = !routingReady ? 'failover-routing'
+    : !measurable ? 'failover-unmeasurable'
+    : (active ? 'failover-active' : 'failover-standby');
+  const status = !routingReady
+    ? 'Routage non prêt — métriques d\'origine inconnues, bascule bloquée'
+    : !measurable
+    ? (active
+      ? 'Sonde non mesurable — failover actif, décision suspendue'
+      : 'Sonde non mesurable — décision suspendue (vérifiez la passerelle du primaire)')
+    : (active
       ? '⚠️ FAILOVER ACTIF — Bascule sur ' + (failoverState.config.secondary_name || 'secondary')
-      : '✅ Failover en standby — ' + (failoverState.config.primary_name || 'primary') + ' actif')
+      : '✅ Failover en standby — ' + (failoverState.config.primary_name || 'primary') + ' actif');
+  return '<div class="failover-banner ' + cls + '">'
+    + '<span class="failover-banner-icon">' + (!routingReady ? '🔒' : (!measurable ? '⚠️' : (active ? '⚡' : '🛡️'))) + '</span>'
+    + '<span class="failover-banner-text">'
+    + status
     + (probes ? ' · sondes ' + probes : '')
     + '</span>'
     + '<span class="failover-banner-count">Switches: ' + (failoverState.failover_count || 0) + '</span>'
@@ -430,7 +446,7 @@ function escapeHtml(value) {
 async function loadLogFiles() {
   try {
     logFiles = await api.getLogFiles();
-  } catch (err) {
+  } catch {
     logFiles = [];
   }
 }
@@ -812,7 +828,7 @@ function bindEvents() {
 export async function loadSettings() {
   try {
     settingsData = await api.getSettings();
-  } catch (err) {
+  } catch {
     // Use defaults
   }
 }
@@ -860,11 +876,11 @@ function renderExpertView() {
       + '<div class="expert-field"><span class="expert-label">MAC</span><span class="expert-value">' + d.mac_address + '</span></div>'
       + '<div class="expert-field"><span class="expert-label">Vitesse</span><span class="expert-value">' + d.speed + '</span></div>'
       + '<div class="expert-field"><span class="expert-label">IP</span><span class="expert-value expert-ip">' + d.ip_address + '</span></div>'
-      + '<div class="expert-field"><span class="expert-label">Masque</span><span class="expert-value">' + d.subnet_mask + '</span></div>'
+      + expertMaskField(d)
       + '<div class="expert-field"><span class="expert-label">Passerelle</span><span class="expert-value expert-gw">' + d.default_gateway + '</span></div>'
       + '<div class="expert-field"><span class="expert-label">DNS</span><span class="expert-value">' + d.dns_servers + '</span></div>'
-      + '<div class="expert-field"><span class="expert-label">DHCP</span><span class="expert-value">' + (d.dhcp_enabled ? '\u2705 Oui' : '\u274c Non') + '</span></div>'
-      + '<div class="expert-field"><span class="expert-label">M\u00e9trique</span><span class="expert-value">' + (d.routing_metric != null ? d.routing_metric : 'N/A') + '</span></div>'
+      + expertDhcpField(d)
+      + expertMetricField(d)
       + '</div>'
       + '</div>';
   }).join('');

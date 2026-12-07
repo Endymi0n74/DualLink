@@ -88,6 +88,8 @@ body::after{width:350px;height:350px;background:radial-gradient(circle,var(--acc
 .failover-banner{display:flex;align-items:center;gap:10px;padding:10px 16px;border-radius:var(--radius-sm);margin-top:12px;font-size:13px;font-weight:500;border:1px solid var(--glass-border);animation:fade-in .4s ease}
 .failover-standby{background:rgba(0,255,136,.06);border-color:rgba(0,255,136,.2)}
 .failover-active{background:rgba(255,170,34,.08);border-color:rgba(255,170,34,.3);animation:pulse-border 2s ease infinite}
+.failover-unmeasurable{background:rgba(255,68,102,.08);border-color:rgba(255,68,102,.35)}
+.failover-routing{background:rgba(255,68,102,.1);border-color:rgba(255,68,102,.45);border-style:dashed}
 .failover-banner-icon{font-size:18px}
 /* Bannière « DualLink tourne sans droits admin »: bloqueur explicite, l'utilisateur voit pourquoi les actions échoueront. */
 .elevation-banner{display:flex;align-items:flex-start;gap:10px;padding:12px 18px;border-radius:var(--radius-sm);font-size:13px;background:rgba(255,70,90,.08);border:1px solid rgba(255,70,90,.35);animation:fade-in .4s ease}
