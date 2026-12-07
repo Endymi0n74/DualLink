@@ -3,6 +3,33 @@
 Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versions selon
 [SemVer](https://semver.org/lang/fr/). Fenêtre Windows uniquement.
 
+## [1.3.7] — 2026-12-07
+
+Garde-fous de CI et documentation. **Aucun changement fonctionnel** : la sélection des sondes est
+refactorée sans modifier le comportement, et deux tests couvrent les cas virtuel routable et non
+routable.
+
+### Ajouté
+
+- Workflow `ci.yml` sur `push`/`pull_request` vers `master` : contrôle de version avant installation,
+  `npm ci`, `cargo fmt --check`, `cargo clippy -D warnings` et 68 tests.
+- `scripts/check-uac-manifest.ps1` : extraction de `RT_MANIFEST` avec `mt.exe`, vérification de
+  `requireAdministrator` avant publication.
+
+### Modifié
+
+- Release : `npm ci` au lieu de `npm install`, composants `rustfmt`/`clippy`, formatage, tests hors
+  ligne et contrôle UAC de l'exe après le build, avant la publication.
+- Sélection des sondes : prédicat unique `probe_target`, sans changement de comportement ; deux tests
+  couvrent les cartes virtuelles routables et non routables.
+-   `MEMORY.md` compacté (418 → 239 lignes) ; l'historique des releases et les preuves CI vivent dans
+  `CHANGELOG.md`.
+
+### Vérifié
+
+- 68 tests, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `npm run build`.
+- Build release Windows et manifeste UAC (`requireAdministrator`) vérifiés localement.
+
 ## [1.3.6] — 2026-12-07
 
 Failover plus fiable après un redémarrage, sondes multi-cibles et cartes virtuelles reconnues par

@@ -24,7 +24,7 @@
 
 ## État courant (2026-12-07)
 
-- **Version** : 1.3.6, tag `v1.3.6`, release GitHub *Latest* du 2026-12-07. Aucun bump depuis.
+- **Version** : 1.3.7, release en préparation ; tag `v1.3.7` à créer.
 - **17 commandes Tauri** : cartes (`list_adapters`, `enable_adapter`, `disable_adapter`,
   `configure_load_balancing`), failover (`enable_auto_failover`, `disable_auto_failover`), réglages
   (`get_settings`, `save_settings`), USB (`arm_usb_tethering`, `open_tethering_screen`, `adb_status`),
@@ -34,7 +34,6 @@
   `proc`. Tous passent avec `cargo test --offline` (66 au moment de la v1.3.6 ; 2 ajoutés depuis).
 - **Taille** : src Rust 4 605 lignes (5 `main`, 75 `proc`, 201 `logger`, 393 `adb`, 746 `lib`,
   1 313 `network`, 1 872 `monitor`, tests inclus), frontend 1 264 lignes, scripts + CI 371.
-  Build local actuel : 26,94 kB JS, 14,95 kB CSS (26,62 kB au moment de la v1.3.6).
 - **Dépendances** : Tauri 2, `tauri-plugin-single-instance`, serde, serde_json, tokio (`rt`, `sync`,
   `time`), anyhow, chrono ; frontend `@tauri-apps/api` 2.12.3, CLI 2.12.2, Vite 5.4.21.
 - **Réglages par défaut** : intervalle 5 s, cible `1.1.1.1`, refresh adaptateurs 30 s,
