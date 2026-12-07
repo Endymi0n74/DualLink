@@ -49,6 +49,9 @@ jobs:
       - name: Install frontend dependencies
         run: npm install
 
+      - name: Check version consistency
+        run: npm run check:versions
+
       # Garde-fou : `cargo clippy -D warnings` doit passer avant toute
       # publication. Le crate ne compile que si `frontendDist` (../dist)
       # existe ; un placeholder suffit ici, le vrai front est construit
@@ -66,7 +69,6 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tauriScript: npx tauri
-          releaseId: ${{ github.event_name == 'workflow_dispatch' && '' || '' }}
 
 
       # Le nom du ZIP est dérivé du tag (v1.1.0 -> DualLink_1.1.0_x64-portable.zip).
