@@ -22,7 +22,7 @@ routable.
   ligne et contrôle UAC de l'exe après le build, avant la publication.
 - Sélection des sondes : prédicat unique `probe_target`, sans changement de comportement ; deux tests
   couvrent les cartes virtuelles routables et non routables.
--   `MEMORY.md` compacté (418 → 239 lignes) ; l'historique des releases et les preuves CI vivent dans
+- `MEMORY.md` compacté (418 → 239 lignes) ; l'historique des releases et les preuves CI vivent dans
   `CHANGELOG.md`.
 
 ### Vérifié
